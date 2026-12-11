@@ -692,8 +692,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         async def _watch_disconnect() -> None:
             while not sql_task.done():
                 if await request.is_disconnected():
-                    active_executor.cancel(qid)
                     sql_task.cancel()
+                    await asyncio.to_thread(active_executor.cancel, qid)
                     return
                 await asyncio.sleep(0.1)
 
@@ -701,10 +701,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             return await sql_task
         except asyncio.CancelledError:
-            active_executor.cancel(qid)
             if not sql_task.done():
                 sql_task.cancel()
                 await asyncio.gather(sql_task, return_exceptions=True)
+            await asyncio.to_thread(active_executor.cancel, qid)
             if await request.is_disconnected():
                 return {"error": "Query cancelled."}
             raise

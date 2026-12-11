@@ -6,7 +6,6 @@ import json
 import tempfile
 from collections.abc import Iterator
 from contextlib import ExitStack
-from pathlib import Path
 from typing import Any
 
 from autopsy.agents.base import HarnessCapabilities, HarnessChatRequest, HarnessModel
@@ -149,16 +148,14 @@ class ClaudeHarness(CLIHarness):
             "stream-json",
             "--verbose",
             "--include-partial-messages",
+            "--strict-mcp-config",
             "--mcp-config",
             config.name,
             "--allowedTools",
             ",".join(f"mcp__autopsy__{t}" for t in CHAT_ALLOWED_MCP_TOOLS),
+            "--append-system-prompt",
+            bundled_skills(),
         ]
-        root = Path(__file__).resolve().parents[3]
-        if (root / ".claude-plugin" / "plugin.json").exists():
-            command.extend(["--plugin-dir", str(root)])
-        else:
-            command.extend(["--append-system-prompt", bundled_skills()])
         if request.session_id:
             command.extend(["--resume", request.session_id])
         if request.model:

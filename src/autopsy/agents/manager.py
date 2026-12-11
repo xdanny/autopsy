@@ -155,21 +155,31 @@ class AgentManager:
 
     @staticmethod
     def _verify_legacy_claude_dataset(session_id: str, dataset: str) -> None:
-        """Reject legacy Claude adoption if a local transcript records a different dataset context."""
+        """Fail-closed check: legacy Claude adoption requires a transcript proving dataset ownership."""
         claude_projects = Path.home() / ".claude" / "projects"
         if not claude_projects.is_dir():
-            return
+            raise AgentHarnessError(
+                "Unknown or unverified legacy session for this dataset.", status_code=409
+            )
         needle = f"{session_id}.jsonl"
+        marker = re.compile(r"\[autopsy context:\s*dataset='([^']+)'")
+        matched_dataset: str | None = None
         for transcript in claude_projects.rglob(needle):
             try:
-                head = transcript.read_text(encoding="utf-8", errors="replace")[:32768]
+                with transcript.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        found = marker.search(line)
+                        if found:
+                            matched_dataset = found.group(1)
+                            break
             except OSError:
                 continue
-            match = re.search(r"\[autopsy context:\s*dataset='([^']+)'", head)
-            if match and match.group(1) != dataset:
-                raise AgentHarnessError(
-                    "Session belongs to a different dataset or harness.", status_code=409
-                )
+            if matched_dataset is not None:
+                break
+        if matched_dataset != dataset:
+            raise AgentHarnessError(
+                "Unknown or unverified legacy session for this dataset.", status_code=409
+            )
 
     @staticmethod
     def _check_owner(binding: dict[str, Any] | None, dataset: str, hid: str) -> None:

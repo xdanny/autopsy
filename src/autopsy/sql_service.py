@@ -203,7 +203,10 @@ async def execute_agent_sql(
                         last_emit = now
                         await progress("streaming")
         except asyncio.CancelledError:
-            executor.cancel(qid)
+            try:
+                await asyncio.shield(asyncio.to_thread(executor.cancel, qid))
+            except Exception:
+                pass
             try:
                 await asyncio.shield(progress("error", error="Query cancelled."))
             except Exception:

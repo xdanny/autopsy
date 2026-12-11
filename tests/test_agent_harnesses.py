@@ -404,9 +404,11 @@ async def test_claude_protocol_and_facade(cfg, fake_cli):
     launched = json.loads(capture.read_text())
     args = launched["args"]
     expected_tools = ",".join(f"mcp__autopsy__{t}" for t in mcp.CHAT_ALLOWED_MCP_TOOLS)
+    assert "--strict-mcp-config" in args
+    assert "--plugin-dir" not in args
     assert args[args.index("--allowedTools") + 1] == expected_tools
     assert args[args.index("--model") + 1] == "sonnet"
-    assert Path(args[args.index("--plugin-dir") + 1], ".claude-plugin/plugin.json").is_file()
+    assert "error-analysis" in args[args.index("--append-system-prompt") + 1]
     assert "first" not in args
     assert launched["stdin"].startswith("[autopsy context:") and launched["stdin"].endswith("first")
     mcp_env = launched["mcp"]["mcpServers"]["autopsy"]["env"]
@@ -600,7 +602,14 @@ async def test_manager_ownership_defaults_and_lock(cfg, fake_cli, tmp_path, monk
         mgr.get_harness("claude")
 
 
-async def test_unavailable_default_and_legacy_binding(cfg, fake_cli):
+async def test_unavailable_default_and_legacy_binding(cfg, fake_cli, tmp_path, monkeypatch):
+    fake_home = tmp_path / "home"
+    proj = fake_home / ".claude" / "projects" / "demo"
+    proj.mkdir(parents=True)
+    # Place marker past 32 KiB to prove full transcript scanning works
+    (proj / "legacy.jsonl").write_text(("x" * 40000) + "\n[autopsy context: dataset='test-dataset']\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
     mgr = AgentManager(cfg)
     assert mgr.status()["active_harness"] is None
     with pytest.raises(AgentHarnessError) as err:
@@ -612,6 +621,11 @@ async def test_unavailable_default_and_legacy_binding(cfg, fake_cli):
         "claude",
         events=[{"type": "system", "session_id": "legacy"}, {"type": "result", "is_error": True}],
     )
+    # Missing transcript must fail closed with 409
+    with pytest.raises(AgentHarnessError) as missing_err:
+        await mgr.prepare_chat(Store(), harness="claude", session_id="unverified-missing", message="hi")
+    assert missing_err.value.status_code == 409
+
     updates = [
         e
         async for e in mgr.chat_stream(
@@ -1036,3 +1050,58 @@ async def test_mcp_dataset_scope_and_chat_tool_guards(monkeypatch):
 
     err_merge = json.loads(await mcp_server.ea_merge_axial_codes("ds-allowed", ["a", "b"]))
     assert "disabled in browser chat" in err_merge["error"]
+
+
+async def test_local_cuda_worker_lock_never_leaks_on_cancel_while_queued(tmp_path, monkeypatch):
+    import pyarrow as pa
+
+    from autopsy.quail_exec import QuailExecutor
+
+    cfg = Settings(storage_uri=str(tmp_path), quail_backend="quail")
+    ex = QuailExecutor(cfg)
+    monkeypatch.setattr(QuailExecutor, "_has_local_cuda_quail", staticmethod(lambda: True))
+
+    # Hold _worker_lock so the streaming CUDA branch queues waiting for it
+    assert ex._worker_lock.acquire(blocking=False)
+    try:
+        async def _consume():
+            async for _ in ex.execute_stream(
+                query_id="q-queued",
+                sql="SELECT 1",
+                tables={"traces": pa.table({"trace_id": ["t1"]})},
+                task_kind="sql",
+            ):
+                pass
+
+        task = asyncio.create_task(_consume())
+        await asyncio.sleep(0.15)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        ex._worker_lock.release()
+
+    # Give the worker thread a moment to observe aborted/release if it raced acquire
+    await asyncio.sleep(0.15)
+    assert ex._worker_lock.acquire(blocking=False), "Worker lock leaked after cancellation!"
+    ex._worker_lock.release()
+
+
+async def test_executor_cancel_is_idempotent_under_concurrent_calls(tmp_path, monkeypatch):
+    from autopsy.quail_exec import QuailExecutor
+
+    cfg = Settings(storage_uri=str(tmp_path), quail_endpoint="https://modal.example.test")
+    ex = QuailExecutor(cfg)
+    posts: list[str] = []
+
+    def _fake_post(url, **kwargs):
+        posts.append(url)
+        return SimpleNamespace(status_code=200)
+
+    monkeypatch.setattr("autopsy.quail_exec.httpx.post", _fake_post)
+    await asyncio.gather(
+        asyncio.to_thread(ex.cancel, "q-once"),
+        asyncio.to_thread(ex.cancel, "q-once"),
+        asyncio.to_thread(ex.cancel, "q-once"),
+    )
+    assert len(posts) == 1

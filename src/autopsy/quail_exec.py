@@ -380,6 +380,7 @@ class QuailExecutor:
         self.settings = settings
         self._active_flight_clients: dict[str, QuailFlightClient] = {}
         self._cancel_flags: set[str] = set()
+        self._cancel_lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._active_local_conn: tuple[Any, ...] | None = None
         self._config_generation: int = 0
@@ -584,9 +585,10 @@ class QuailExecutor:
 
     def is_cancelled(self, query_id: str) -> bool:
         """True if `query_id` or a parent query prefix (`parent:sub`) has been cancelled."""
-        if query_id in self._cancel_flags:
-            return True
-        return any(query_id.startswith(flag + ":") for flag in self._cancel_flags)
+        with self._cancel_lock:
+            if query_id in self._cancel_flags:
+                return True
+            return any(query_id.startswith(flag + ":") for flag in self._cancel_flags)
 
     @property
     def backend_mode(self) -> str:
@@ -740,7 +742,10 @@ class QuailExecutor:
             )
 
     def cancel(self, query_id: str) -> bool:
-        self._cancel_flags.add(query_id)
+        with self._cancel_lock:
+            if query_id in self._cancel_flags:
+                return True
+            self._cancel_flags.add(query_id)
         if self.backend_mode == "quail-flight":
             client = self._active_flight_clients.get(query_id)
             if client is not None:
@@ -789,7 +794,8 @@ class QuailExecutor:
     ) -> AsyncIterator[tuple[list[dict[str, Any]], dict[str, Any]]]:
         """Yield (normalized_rows, metrics) from a real Quail GPU backend."""
         self.require_available()
-        self._cancel_flags.discard(query_id)
+        with self._cancel_lock:
+            self._cancel_flags.discard(query_id)
         t0 = time.monotonic()
         ctx = context or {}
 
@@ -981,7 +987,28 @@ class QuailExecutor:
                 return
 
             # Streaming local CUDA Quail backend: fresh Session per query under worker lock
+            lock_state = threading.Lock()
+            lock_held = False
+            aborted = False
+            session: Any = None
+            reader: Any = None
+
+            def _acquire_lock() -> bool:
+                nonlocal lock_held
+                while True:
+                    with lock_state:
+                        if aborted or self.is_cancelled(query_id):
+                            return False
+                    if self._worker_lock.acquire(timeout=0.05):
+                        with lock_state:
+                            if aborted or self.is_cancelled(query_id):
+                                self._worker_lock.release()
+                                return False
+                            lock_held = True
+                            return True
+
             def _open_stream() -> tuple[Any, Any]:
+                nonlocal session, reader
                 cfg = self._build_engine_config()
                 sess = quail.Session(config=cfg)
                 sess.__enter__()
@@ -990,22 +1017,35 @@ class QuailExecutor:
                         id_col = _table_id_col(tbl) or ""
                         sess.register(name, tbl, id_col=id_col)
                     rdr = sess.sql(sql).execute_stream(batch_rows=batch_rows)
-                    return sess, rdr
                 except Exception:
                     sess.close()
                     raise
+                with lock_state:
+                    if aborted or self.is_cancelled(query_id):
+                        try:
+                            rdr.close()
+                        except Exception:
+                            pass
+                        try:
+                            sess.close()
+                        except Exception:
+                            pass
+                        return None, None
+                    session, reader = sess, rdr
+                return sess, rdr
 
-            await asyncio.to_thread(self._worker_lock.acquire)
-            session = None
-            reader = None
             try:
+                if not await asyncio.to_thread(_acquire_lock):
+                    return
                 if self.is_cancelled(query_id):
                     return
-                session, reader = await asyncio.to_thread(_open_stream)
+                sess_opened, rdr_opened = await asyncio.to_thread(_open_stream)
+                if sess_opened is None or rdr_opened is None:
+                    return
                 while True:
                     if self.is_cancelled(query_id):
                         return
-                    batch = await asyncio.to_thread(_read_next_batch, reader)
+                    batch = await asyncio.to_thread(_read_next_batch, rdr_opened)
                     if batch is _BATCH_END:
                         break
                     raw_rows = batch.to_pylist()
@@ -1020,15 +1060,23 @@ class QuailExecutor:
                         "device": device_name,
                     }
             finally:
-                if reader is not None:
+                with lock_state:
+                    aborted = True
+                    rdr_to_close, sess_to_close = reader, session
+                    reader = None
+                    session = None
+                    should_release = lock_held
+                    lock_held = False
+                if rdr_to_close is not None:
                     try:
-                        reader.close()
+                        rdr_to_close.close()
                     except Exception:
                         pass
-                if session is not None:
+                if sess_to_close is not None:
                     try:
-                        session.close()
+                        sess_to_close.close()
                     except Exception:
                         pass
-                self._worker_lock.release()
+                if should_release:
+                    self._worker_lock.release()
             return
