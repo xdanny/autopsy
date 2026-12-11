@@ -616,7 +616,7 @@ export function DashboardView({
             <p className="muted" style={{ margin: 0, fontSize: 13 }}>
               {currentHarness
                 ? `Local ${currentHarness.display_name} CLI (\`${currentHarness.binary_name}\`) was not found on this host.`
-                : "No local agent harness CLI (`pi`, `codex`, or `claude`) was found on this machine."}
+                : "No local ACP agent (`opencode`, `gemini`, `pi-acp`, `codex-acp`, `claude-agent-acp`) or `pi` CLI was found on this machine."}
               {agentStatus?.any_available
                 ? " Pick another installed harness above, or connect an external MCP agent:"
                 : " Install Pi, Codex, or Claude Code locally, or connect any MCP client to the autopsy server:"}

@@ -53,7 +53,9 @@ class AgentManager:
         self.registry = (
             registry
             if registry is not None
-            else default_registry(load_entry_points=getattr(settings, "agent_entry_points", False))
+            else default_registry(
+                settings=settings, load_entry_points=getattr(settings, "agent_entry_points", False)
+            )
         )
         self._instances: dict[str, BaseAgentHarness] = {}
         self._revision = self.registry.revision
@@ -113,7 +115,11 @@ class AgentManager:
             active = self.resolve_harness_id()
         except AgentHarnessError:
             active = None
-        claude = shutil.which("claude")
+        claude = (
+            shutil.which("claude-agent-acp")
+            or shutil.which("claude-code-acp")
+            or shutil.which("claude")
+        )
         launch = mcp_command()
         return {
             "claude_cli_available": bool(claude),
@@ -152,63 +158,6 @@ class AgentManager:
             return {}
         except (OSError, ValueError) as exc:
             raise AgentHarnessError("Cannot read agent session bindings.", status_code=500) from exc
-
-    @staticmethod
-    def _verify_legacy_claude_dataset(session_id: str, dataset: str) -> None:
-        """Fail-closed check: legacy Claude adoption requires user-message markers proving single-dataset ownership."""
-        claude_projects = Path.home() / ".claude" / "projects"
-        if not claude_projects.is_dir():
-            raise AgentHarnessError(
-                "Unknown or unverified legacy session for this dataset.", status_code=409
-            )
-        needle = f"{session_id}.jsonl"
-        marker = re.compile(r"\[autopsy context:\s*dataset='([^']+)'")
-        transcripts = list(claude_projects.rglob(needle))
-        if not transcripts:
-            raise AgentHarnessError(
-                "Unknown or unverified legacy session for this dataset.", status_code=409
-            )
-        found_datasets: set[str] = set()
-        for transcript in transcripts:
-            try:
-                with transcript.open("r", encoding="utf-8", errors="replace") as fh:
-                    for raw_line in fh:
-                        line = raw_line.strip()
-                        if not line:
-                            continue
-                        try:
-                            entry = json.loads(line)
-                        except ValueError:
-                            raise AgentHarnessError(
-                                "Unknown or unverified legacy session for this dataset.",
-                                status_code=409,
-                            )
-                        if not isinstance(entry, dict) or entry.get("type") != "user":
-                            continue
-                        msg = entry.get("message")
-                        if not isinstance(msg, dict) or msg.get("role") != "user":
-                            continue
-                        content = msg.get("content")
-                        texts: list[str] = []
-                        if isinstance(content, str):
-                            texts.append(content)
-                        elif isinstance(content, list):
-                            for blk in content:
-                                if isinstance(blk, dict) and blk.get("type") == "text":
-                                    txt = blk.get("text")
-                                    if isinstance(txt, str):
-                                        texts.append(txt)
-                        for txt in texts:
-                            for m in marker.finditer(txt):
-                                found_datasets.add(m.group(1))
-            except OSError as exc:
-                raise AgentHarnessError(
-                    "Unknown or unverified legacy session for this dataset.", status_code=409
-                ) from exc
-        if found_datasets != {dataset}:
-            raise AgentHarnessError(
-                "Unknown or unverified legacy session for this dataset.", status_code=409
-            )
 
     @staticmethod
     def _check_owner(binding: dict[str, Any] | None, dataset: str, hid: str) -> None:
@@ -259,36 +208,35 @@ class AgentManager:
         provider: str | None = None,
         thinking: str | None = None,
     ) -> PreparedChatTurn:
-        binding = self._bindings().get(session_id) if session_id is not None else None
-        if harness is None and session_id is not None:
-            if binding is not None and binding.get("harness_id"):
-                hid = self.resolve_harness_id(str(binding["harness_id"]))
-            elif self.registry.has("claude") and self._instance("claude").status().available:
-                hid = "claude"
-            else:
-                hid = self.resolve_harness_id(None)
-        else:
-            hid = self.resolve_harness_id(harness)
         key = None
         lock = asyncio.Lock()
         if session_id is not None:
-            if hid in {"pi", "claude", "codex"} and not re.fullmatch(
-                r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}", session_id
-            ):
+            binding = self._bindings().get(session_id)
+            owner = binding.get("harness_id") if binding else None
+            requested = owner if harness in (None, "auto") else harness
+            if requested == "pi":
+                valid = re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}", session_id)
+            else:
+                valid = (
+                    0 < len(session_id) <= 256
+                    and not any(ord(c) < 32 or ord(c) == 127 for c in session_id)
+                    and not any(part in session_id for part in ("/", "\\", ".."))
+                )
+            if not valid:
                 raise AgentHarnessError("Invalid session ID.", status_code=409)
-            self._check_owner(binding, store.slug, hid)
-            if binding is None:
-                if hid != "claude":
-                    raise AgentHarnessError("Unknown session for this harness.", status_code=409)
-                self._verify_legacy_claude_dataset(session_id, store.slug)
+            if not owner:
+                raise AgentHarnessError("Unknown session for this harness.", status_code=409)
+            self._check_owner(binding, store.slug, requested)
+            hid = self.resolve_harness_id(requested)
             key = f"{hid}:{session_id}"
             existing = self._locks.get(key)
             if (existing and existing.locked()) or key in self._pending:
                 raise AgentHarnessError(_BUSY, status_code=409)
-            if binding:
-                if not model or model == binding.get("model"):
-                    provider = provider or binding.get("provider")
-                model = model or binding.get("model")
+            if not model or model == binding.get("model"):
+                provider = provider or binding.get("provider")
+            model = model or binding.get("model")
+        else:
+            hid = self.resolve_harness_id(harness)
         try:
             is_default = hid == self.resolve_harness_id()
         except AgentHarnessError:
@@ -320,12 +268,11 @@ class AgentManager:
             raise AgentHarnessError(_BUSY, status_code=409)
         async with prepared.lock:
             try:
-                # A legacy Claude resume may announce an ID before it rejects the resume.
-                # Establish its first ownership record only after the CLI confirms success.
                 sid = prepared.request.session_id
                 binding = self._bindings().get(sid) if sid else None
                 self._check_owner(binding, store.slug, prepared.harness_id)
-                legacy = prepared.harness_id == "claude" and sid is not None and binding is None
+                if sid is not None and binding is None:
+                    raise AgentHarnessError("Unknown session for this harness.", status_code=409)
                 claimed = {sid} if sid else set()
                 stream = prepared.harness.chat_stream(store, prepared.request)
                 try:
@@ -346,8 +293,7 @@ class AgentManager:
                             if sid not in claimed:
                                 self._claim_session(sid, prepared.lock)
                                 claimed.add(sid)
-                            if not legacy or event["type"] == "done":
-                                self._save_binding(sid, store.slug, prepared)
+                            self._save_binding(sid, store.slug, prepared)
                             self._locks[key] = prepared.lock
                         yield update
                 finally:

@@ -91,6 +91,38 @@ async def _reap_descendants(proc: asyncio.subprocess.Process) -> None:
     await _stop_group(proc)
 
 
+async def stop_managed_process(
+    proc: asyncio.subprocess.Process,
+    stderr_task: asyncio.Task[str],
+    extra_tasks: tuple[asyncio.Task, ...] = (),
+) -> None:
+    """Stop the owned process group even when the response consumer disconnects."""
+    with CancelScope(shield=True):
+        for task in extra_tasks:
+            task.cancel()
+        await asyncio.gather(*extra_tasks, return_exceptions=True)
+        await _stop_group(proc)
+        try:
+            async with asyncio.timeout(2.0):
+                # Discard buffered stdout so a paused pipe cannot block wait().
+                if proc.stdout is not None:
+                    while await proc.stdout.read(65536):
+                        pass
+                await proc.wait()
+                await stderr_task
+        except TimeoutError:
+            # A detached descendant can keep inherited pipes open past leader exit.
+            transport = getattr(proc, "_transport", None)
+            if transport is not None:
+                for fd in (0, 1, 2):
+                    if pipe := transport.get_pipe_transport(fd):
+                        pipe.close()
+            stderr_task.cancel()
+            await asyncio.gather(stderr_task, return_exceptions=True)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+
+
 @asynccontextmanager
 async def run_process(
     command: list[str],
@@ -122,40 +154,7 @@ async def run_process(
         if rc:
             raise RuntimeError(await stderr or f"{Path(command[0]).name} exited with code {rc}")
     finally:
-        # Starlette's disconnect scope can cancel every subsequent await during cleanup.
-        with CancelScope(shield=True):
-            reap.cancel()
-            with suppress(asyncio.CancelledError):
-                await reap
-            await _stop_group(proc)
-
-            async def _drain_and_reap() -> None:
-                # Discard unread buffered output so wait() can complete after an early consumer exit.
-                while await proc.stdout.read(65536):
-                    pass
-                await proc.wait()
-                await stderr
-                if feed:
-                    await feed
-
-            try:
-                await asyncio.wait_for(_drain_and_reap(), timeout=2.0)
-            except TimeoutError:
-                # A detached grandchild may still hold inherited output pipes; close our ends so we never hang.
-                transport = getattr(proc, "_transport", None)
-                if transport is not None:
-                    for fd in (0, 1, 2):
-                        pipe = transport.get_pipe_transport(fd)
-                        if pipe is not None:
-                            with suppress(Exception):
-                                pipe.close()
-                for task in (stderr, feed):
-                    if task is not None and not task.done():
-                        task.cancel()
-                        with suppress(asyncio.CancelledError, Exception):
-                            await task
-                with suppress(TimeoutError):
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+        await stop_managed_process(proc, stderr, (reap, feed) if feed else (reap,))
 
 
 @dataclass

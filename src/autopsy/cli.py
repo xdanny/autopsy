@@ -96,7 +96,10 @@ def serve(
     splash_max_concurrent: Optional[int] = typer.Option(None, min=1, max=8, help="Concurrent lanes for direct Splash native backend (1..8)"),
     model: Optional[str] = typer.Option(None, help="Quail model name (default: qwen4-35b-oq6e-mtp for splash/omlx, qwen4-35b-a3b-fp8 for quail)"),
     device: Optional[str] = typer.Option(None, help="Quail device spec (default: apple-m5-pro-64gb for splash/omlx, h100-sxm for quail)"),
-    agent_harness: Optional[str] = typer.Option(None, help="Default agent chat harness ('auto', 'pi', 'codex', 'claude', or registered plugin ID)"),
+    agent_harness: Optional[str] = typer.Option(
+        None,
+        help="Default agent chat harness ('auto', 'pi-acp', 'pi', 'opencode', 'gemini', 'codex-acp', 'claude-acp', custom AUTOPSY_ACP_HARNESSES, or plugin ID)",
+    ),
     agent_model: Optional[str] = typer.Option(None, help="Default model passed to the selected agent harness"),
     agent_thinking: Optional[str] = typer.Option(None, help="Default thinking/reasoning effort for the agent harness (e.g. low, medium, high)"),
 ) -> None:
@@ -189,7 +192,10 @@ def demo(
     ),
     model: Optional[str] = typer.Option(None, help="Quail model name"),
     device: Optional[str] = typer.Option(None, help="Quail device spec"),
-    agent_harness: Optional[str] = typer.Option(None, help="Default agent chat harness ('auto', 'pi', 'codex', 'claude', or registered plugin ID)"),
+    agent_harness: Optional[str] = typer.Option(
+        None,
+        help="Default agent chat harness ('auto', 'pi-acp', 'pi', 'opencode', 'gemini', 'codex-acp', 'claude-acp', custom AUTOPSY_ACP_HARNESSES, or plugin ID)",
+    ),
     agent_model: Optional[str] = typer.Option(None, help="Default model passed to the selected agent harness"),
     agent_thinking: Optional[str] = typer.Option(None, help="Default thinking/reasoning effort for the agent harness"),
     seed_only: bool = typer.Option(False, help="Import demo data and exit without starting server"),

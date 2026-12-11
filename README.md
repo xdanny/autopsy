@@ -77,21 +77,37 @@ Forward port `50051` to your laptop over SSH or Tailscale. Point `autopsy` at th
 uv run --no-sync autopsy serve --quail-endpoint grpc://127.0.0.1:50051 --model qwen4-35b-a3b-fp8
 ```
 
-## Local Agent Harnesses (No Claude Lock-In)
+## Local Agent Harnesses (ACP-First, No Claude Lock-In)
 
-`autopsy` ships a pluggable `BaseAgentHarness` interface (`autopsy.agents`) with built-in adapters for **Pi** (`pi`), **Codex** (`codex`), and **Claude Code** (`claude`). When `AUTOPSY_AGENT_HARNESS=auto` (default), `autopsy` selects the first installed harness in `pi -> codex -> claude` order and lets you switch harnesses or models directly in the **Dashboard** chat header.
+`autopsy` uses the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) (`agent-client-protocol`) through a pluggable `BaseAgentHarness` interface (`autopsy.agents`), plus a thin native `PiHarness` fallback for local `pi` until `pi-acp` is installed.
+
+Built-in presets (selected in `auto` order):
+
+- **`pi-acp`** (`pi-acp`) — Pi over ACP
+- **`pi`** (`pi`) — thin native fallback for local Pi (`@earendil-works/pi-coding-agent`)
+- **`opencode`** (`opencode acp`) — OpenCode native ACP
+- **`gemini`** (`gemini --acp`) — Gemini CLI native ACP
+- **`codex-acp`** (`codex-acp`) — Codex ACP adapter
+- **`claude-acp`** (`claude-agent-acp` / `claude-code-acp`) — Claude Code ACP adapter
+
+Register additional ACP agents without writing Python by setting `AUTOPSY_ACP_HARNESSES` to a JSON object or list:
+
+```bash
+AUTOPSY_ACP_HARNESSES='{"my-agent": ["my-agent", "--acp"]}' \
+  uv run --no-sync autopsy serve --agent-harness my-agent
+```
 
 Override defaults from the CLI or environment:
 
 ```bash
+uv run --no-sync autopsy serve --agent-harness opencode --agent-model opencode/big-pickle
 uv run --no-sync autopsy serve --agent-harness pi --agent-model google-ai-ultra/gemini-4-neon
-uv run --no-sync autopsy serve --agent-harness codex --agent-model gpt-5.4 --agent-thinking high
-uv run --no-sync autopsy serve --agent-harness claude
+uv run --no-sync autopsy serve --agent-harness gemini
 ```
 
-All browser-connected harnesses share the FastAPI server's live Quail/Splash executor via `autopsy-mcp` (`POST /api/v1/datasets/{dataset}/agent/sql`) in single-worker `autopsy serve` (the CLI default), so running `ea_run_sql` from Pi, Codex, or Claude never spawns duplicate local GPU/Splash workers. Multi-worker ASGI deployments run per-worker executors and event buses.
+All browser-connected harnesses receive `autopsy-mcp` over stdio (via ACP `mcpServers` or Pi's extension bridge) locked to the active dataset (`AUTOPSY_LOCKED_DATASET`, `AUTOPSY_MCP_PROFILE=chat`) and route GPU-backed SQL through the FastAPI server (`POST /api/v1/datasets/{dataset}/agent/sql`) in single-worker `autopsy serve` (the CLI default), so running `ea_run_sql` never spawns duplicate local GPU/Splash workers. Multi-worker ASGI deployments run per-worker executors and event buses.
 
-To register a custom harness, subclass `BaseAgentHarness` (`autopsy.agents.base`) and register it on `AgentHarnessRegistry` (or expose a Python entry point under `autopsy.agent_harnesses` and set `AUTOPSY_AGENT_ENTRY_POINTS=true`).
+To register a custom Python harness, subclass `BaseAgentHarness` (`autopsy.agents.base`) and register it on `AgentHarnessRegistry` (or expose a Python entry point under `autopsy.agent_harnesses` and set `AUTOPSY_AGENT_ENTRY_POINTS=true`).
 
 ### Terminal / Standalone MCP & Claude Code Plugin
 

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from functools import partial
 from importlib.metadata import entry_points
-from typing import ClassVar
 
+from autopsy.agents.acp import BUILTIN_ACP_SPECS, AcpAgentHarness, parse_acp_harnesses_config
 from autopsy.agents.base import AgentHarnessError, BaseAgentHarness
-from autopsy.agents.claude import ClaudeHarness
-from autopsy.agents.codex import CodexHarness
 from autopsy.agents.pi import PiHarness
 from autopsy.config import Settings
 from autopsy.loop import ErrorAnalysisLoop
@@ -16,8 +15,11 @@ from autopsy.loop import ErrorAnalysisLoop
 HarnessFactory = Callable[[Settings, ErrorAnalysisLoop | None], BaseAgentHarness]
 
 
+DEFAULT_AUTO_ORDER = ("pi-acp", "pi", "opencode", "gemini", "codex-acp", "claude-acp")
+
+
 class AgentHarnessRegistry:
-    DEFAULT_AUTO_ORDER: ClassVar[tuple[str, ...]] = ("pi", "codex", "claude")
+    DEFAULT_AUTO_ORDER = DEFAULT_AUTO_ORDER
 
     def __init__(self) -> None:
         self._factories: dict[str, HarnessFactory] = {}
@@ -56,10 +58,16 @@ class AgentHarnessRegistry:
         return loaded
 
 
-def default_registry(*, load_entry_points: bool = False) -> AgentHarnessRegistry:
+def default_registry(
+    *, settings: Settings | None = None, load_entry_points: bool = False
+) -> AgentHarnessRegistry:
     registry = AgentHarnessRegistry()
-    for harness in (PiHarness, CodexHarness, ClaudeHarness):
-        registry.register(harness.harness_id, harness)
+    registry.register(PiHarness.harness_id, PiHarness)
+    for spec in BUILTIN_ACP_SPECS:
+        registry.register(spec.harness_id, partial(AcpAgentHarness, spec=spec))
+    if settings and settings.acp_harnesses:
+        for spec in parse_acp_harnesses_config(settings.acp_harnesses):
+            registry.register(spec.harness_id, partial(AcpAgentHarness, spec=spec), override=True)
     if load_entry_points:
         registry.load_entry_points()
     return registry

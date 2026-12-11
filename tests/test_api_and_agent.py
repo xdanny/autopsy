@@ -248,8 +248,11 @@ def test_pluggable_agent_api_and_agent_sql_endpoints(tmp_path: Path) -> None:
     assert "claude_cli_available" in st
     assert any(h["id"] == "stub" and h["available"] for h in st["harnesses"])
     assert any(h["id"] == "pi" for h in st["harnesses"])
-    assert any(h["id"] == "codex" for h in st["harnesses"])
-    assert any(h["id"] == "claude" for h in st["harnesses"])
+    assert any(h["id"] == "pi-acp" for h in st["harnesses"])
+    assert any(h["id"] == "opencode" for h in st["harnesses"])
+    assert any(h["id"] == "gemini" for h in st["harnesses"])
+    assert any(h["id"] == "codex-acp" for h in st["harnesses"])
+    assert any(h["id"] == "claude-acp" for h in st["harnesses"])
 
     # Models endpoint
     m_ok = client.get("/api/v1/agent/models", params={"harness": "stub"})
@@ -445,3 +448,129 @@ def test_internal_server_origin_and_agent_sql_disconnect_cancellation(tmp_path: 
         )
 
     asyncio.run(_exercise_disconnect())
+
+
+def test_flight_cancel_during_submit_close_race_and_idempotency(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression tests for all 3 Arrow Flight cancellation races:
+    1. Cancel arriving while client.submit() is in flight must cancel on the open client before close.
+    2. Explicit cancel() racing with close() must complete before client.close() runs.
+    3. Repeated cancel/cleanup triggers must invoke client.cancel() at most once and client.close() once.
+    """
+    import asyncio
+    import threading
+    import time
+
+    import pyarrow as pa
+
+    from autopsy import quail_exec
+    from autopsy.quail_exec import QuailExecutor, _FlightQueryHandle
+
+    # ── Case 1: Cancel during client.submit() ──
+    submit_entered = threading.Event()
+    allow_submit_return = threading.Event()
+    worker_closed = threading.Event()
+    events: list[str] = []
+
+    class _FakeFlightClient:
+        def __init__(self, endpoint: str, token: str | None = None) -> None:
+            self.closed = False
+
+        def upload_table(self, name: str, table: pa.Table, id_col: str | None = None) -> None:
+            events.append(f"upload:{name}")
+
+        def submit(self, sql: str, query_id: str | None = None) -> dict[str, str]:
+            events.append("submit:enter")
+            submit_entered.set()
+            assert allow_submit_return.wait(timeout=5.0)
+            events.append("submit:return")
+            return {"id": "remote-q1"}
+
+        def stream_batches(self, remote_id: str):
+            events.append("stream_batches")
+            raise AssertionError("stream_batches must not run after cancel during submit")
+
+        def cancel(self, remote_id: str) -> None:
+            assert not self.closed, "cancel() called on a closed Flight client"
+            events.append(f"cancel:{remote_id}")
+
+        def close(self) -> None:
+            assert not self.closed, "close() called more than once"
+            self.closed = True
+            events.append("close")
+            worker_closed.set()
+
+    monkeypatch.setattr(quail_exec, "QuailFlightClient", _FakeFlightClient)
+    cfg = Settings(storage_uri=str(tmp_path), quail_endpoint="grpc://127.0.0.1:50051")
+    executor = QuailExecutor(cfg)
+
+    async def _run_cancel_during_submit() -> None:
+        stream = executor.execute_stream(
+            query_id="q-submit",
+            sql="SELECT 1",
+            tables={"traces": pa.table({"trace_id": ["t1"]})},
+        )
+        consumer = asyncio.create_task(stream.__anext__())
+        assert await asyncio.to_thread(submit_entered.wait, 5.0)
+        # Cancel both via explicit executor.cancel() AND task cancellation while submit() is still blocked
+        executor.cancel("q-submit")
+        consumer.cancel()
+        try:
+            await consumer
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
+        # Now let submit() return its remote_id; worker must cancel before closing
+        allow_submit_return.set()
+        assert await asyncio.to_thread(worker_closed.wait, 5.0)
+
+    asyncio.run(_run_cancel_during_submit())
+    assert events.count("cancel:remote-q1") == 1
+    assert events.count("close") == 1
+    assert events.index("cancel:remote-q1") < events.index("close")
+
+    # ── Case 2 & 3: Explicit cancel() racing with close(), plus repeated cancel/close idempotency ──
+    cancel_started = threading.Event()
+    allow_cancel_finish = threading.Event()
+    race_events: list[str] = []
+
+    class _RaceClient:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def cancel(self, remote_id: str) -> None:
+            assert not self.closed, "cancel() ran after close()"
+            race_events.append(f"cancel:start:{remote_id}")
+            cancel_started.set()
+            assert allow_cancel_finish.wait(timeout=5.0)
+            race_events.append(f"cancel:end:{remote_id}")
+
+        def close(self) -> None:
+            assert not self.closed, "close() ran twice"
+            self.closed = True
+            race_events.append("close")
+
+    race_client = _RaceClient()
+    handle = _FlightQueryHandle(race_client)  # type: ignore[arg-type]
+    assert handle.register_remote_id("remote-q2") is True
+
+    t_cancel = threading.Thread(target=handle.request_cancel)
+    t_cancel.start()
+    assert cancel_started.wait(timeout=5.0)
+
+    # Start two concurrent close() calls and a second request_cancel() while the first cancel RPC is in flight
+    t_close1 = threading.Thread(target=handle.close)
+    t_close2 = threading.Thread(target=handle.close)
+    t_cancel2 = threading.Thread(target=handle.request_cancel)
+    t_close1.start()
+    t_close2.start()
+    t_cancel2.start()
+    time.sleep(0.05)
+    assert not race_client.closed, "close() must wait for in-flight cancel() RPC to finish"
+
+    allow_cancel_finish.set()
+    for t in (t_cancel, t_close1, t_close2, t_cancel2):
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert race_events == ["cancel:start:remote-q2", "cancel:end:remote-q2", "close"]
