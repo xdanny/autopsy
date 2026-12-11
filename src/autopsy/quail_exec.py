@@ -379,6 +379,7 @@ class _FlightQueryHandle:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._submitted_id: str | None = None
+        self._submitting = False
         self._remote_id: str | None = None
         self._cancel_requested = False
         self._cancel_in_flight: set[str] = set()
@@ -388,13 +389,19 @@ class _FlightQueryHandle:
         self._closed = False
         self._in_flight_cancels = 0
 
-    def mark_submitting(self, query_id: str) -> bool:
-        """Atomically refuse submit if already cancelled; otherwise record query_id."""
+    def submit(self, sql: str, *, query_id: str) -> dict[str, Any] | None:
+        """Atomically refuse submit if cancelled; otherwise record query_id and invoke client.submit()."""
         with self._lock:
             if self._cancel_requested or self._closing or self._closed:
-                return False
+                return None
             self._submitted_id = query_id
-            return True
+            self._submitting = True
+        try:
+            return self.client.submit(sql, query_id=query_id)
+        finally:
+            with self._lock:
+                self._submitting = False
+                self._cond.notify_all()
 
     def _notify_cancel_hook(self) -> None:
         if self._on_cancel is not None:
@@ -403,13 +410,37 @@ class _FlightQueryHandle:
             except Exception:
                 pass
 
-    def _run_cancel(self, rid: str) -> None:
+    def _run_cancel(self, rid: str, *, retry_while_submitting: bool = False) -> None:
         succeeded = False
         try:
-            self.client.cancel(rid)
-            succeeded = True
-        except Exception:
-            pass
+            for delay in (0.0, 0.05, 0.15, 0.35, 0.75):
+                if delay > 0.0:
+                    with self._lock:
+                        if (
+                            not self._submitting
+                            or rid in self._cancelled_ids
+                            or self._closing
+                            or self._closed
+                        ):
+                            break
+                        self._cond.wait(timeout=delay)
+                        if (
+                            not self._submitting
+                            or rid in self._cancelled_ids
+                            or self._closing
+                            or self._closed
+                        ):
+                            break
+                try:
+                    self.client.cancel(rid)
+                    succeeded = True
+                    break
+                except Exception:
+                    if not retry_while_submitting:
+                        break
+                    with self._lock:
+                        if not self._submitting or self._closing or self._closed:
+                            break
         finally:
             with self._lock:
                 self._cancel_in_flight.discard(rid)
@@ -445,14 +476,17 @@ class _FlightQueryHandle:
         """Synchronously record cancellation intent before dispatching any remote cancel RPC."""
         with self._lock:
             self._cancel_requested = True
+            self._cond.notify_all()
         self._notify_cancel_hook()
 
     def request_cancel(self) -> None:
-        """Request remote cancellation before client close (retriable if an early attempt fails)."""
+        """Request remote cancellation before client close (retriable if an early attempt races submit)."""
         rid: str | None = None
+        submitting = False
         with self._lock:
             self._cancel_requested = True
             target_rid = self._remote_id or self._submitted_id
+            submitting = self._submitting
             if (
                 target_rid is not None
                 and not self._completed
@@ -466,7 +500,7 @@ class _FlightQueryHandle:
                 rid = target_rid
         self._notify_cancel_hook()
         if rid is not None:
-            self._run_cancel(rid)
+            self._run_cancel(rid, retry_while_submitting=submitting)
 
     def mark_completed(self) -> None:
         with self._lock:
@@ -480,6 +514,7 @@ class _FlightQueryHandle:
                 return
             self._closing = True
             self._cancel_requested = True
+            self._cond.notify_all()
             while self._in_flight_cancels > 0:
                 self._cond.wait()
             target_rid = self._remote_id or self._submitted_id
@@ -488,15 +523,22 @@ class _FlightQueryHandle:
                 and not self._completed
                 and target_rid not in self._cancelled_ids
             ):
-                self._cancelled_ids.add(target_rid)
+                self._cancel_in_flight.add(target_rid)
                 rid_to_cancel = target_rid
         self._notify_cancel_hook()
         try:
             if rid_to_cancel is not None:
+                succeeded = False
                 try:
                     self.client.cancel(rid_to_cancel)
+                    succeeded = True
                 except Exception:
                     pass
+                finally:
+                    with self._lock:
+                        self._cancel_in_flight.discard(rid_to_cancel)
+                        if succeeded:
+                            self._cancelled_ids.add(rid_to_cancel)
             try:
                 self.client.close()
             except Exception:
@@ -989,13 +1031,11 @@ class QuailExecutor:
                         id_col = _table_id_col(tbl)
                         client.upload_table(name, tbl, id_col)
 
-                    if (
-                        cancel_event.is_set()
-                        or self.is_cancelled(query_id)
-                        or not handle.mark_submitting(query_id)
-                    ):
+                    if cancel_event.is_set() or self.is_cancelled(query_id):
                         return
-                    status = client.submit(sql, query_id=query_id)
+                    status = handle.submit(sql, query_id=query_id)
+                    if status is None:
+                        return
                     rid = status.get("id") or query_id
                     if not handle.register_remote_id(rid):
                         return
