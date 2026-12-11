@@ -727,3 +727,67 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
         assert batches_read < 64
 
     asyncio.run(_run_backpressure())
+
+    # ── 4. Hanging submit() reply: cancel_active_run() sends remote cancel IMMEDIATELY while submit() is pending ──
+    hang_entered = threading.Event()
+    release_hang = threading.Event()
+    hang_cancelled = threading.Event()
+    hang_closed = threading.Event()
+    hang_events: list[str] = []
+
+    class _HangingSubmitClient:
+        def __init__(self, endpoint: str, token: str | None = None) -> None:
+            self.closed = False
+
+        def upload_table(self, name: str, table: pa.Table, id_col: str | None = None) -> None:
+            pass
+
+        def submit(self, sql: str, query_id: str | None = None) -> dict[str, str]:
+            hang_events.append(f"accepted:{query_id}")
+            hang_entered.set()
+            assert release_hang.wait(timeout=5.0)
+            return {"id": str(query_id)}
+
+        def cancel(self, remote_id: str) -> None:
+            assert not self.closed
+            hang_events.append(f"cancel:{remote_id}")
+            hang_cancelled.set()
+
+        def close(self) -> None:
+            self.closed = True
+            hang_events.append("close")
+            hang_closed.set()
+
+    monkeypatch.setattr(quail_exec, "QuailFlightClient", _HangingSubmitClient)
+    exec_hang = QuailExecutor(cfg)
+    loop_hang = ErrorAnalysisLoop(cfg, exec_hang, EventBus())
+
+    async def _run_hanging_submit_cancel() -> None:
+        stream = exec_hang.execute_stream(
+            query_id="review-id",
+            sql="SELECT 1",
+            tables={"traces": pa.table({"trace_id": ["t1"]})},
+        )
+        run_task = asyncio.create_task(stream.__anext__())
+        loop_hang._active_state[store.slug] = {"quail_query_id": "review-id"}
+        loop_hang._running_tasks[store.slug] = ("review-id", run_task)
+        assert await asyncio.to_thread(hang_entered.wait, 5.0)
+
+        # Cancel while submit() is STILL blocked — server must receive cancel("review-id") BEFORE submit returns!
+        cancelled = await loop_hang.cancel_active_run(store)
+        assert cancelled == "review-id"
+        assert await asyncio.to_thread(hang_cancelled.wait, 2.0), (
+            f"Remote cancel was not sent while submit() was still pending: {hang_events}"
+        )
+        assert hang_events == ["accepted:review-id", "cancel:review-id"]
+
+        # Now release submit(); handle must NOT send a second cancel and must close cleanly once
+        release_hang.set()
+        try:
+            await run_task
+        except (asyncio.CancelledError, StopAsyncIteration):
+            pass
+        assert await asyncio.to_thread(hang_closed.wait, 5.0)
+
+    asyncio.run(_run_hanging_submit_cancel())
+    assert hang_events == ["accepted:review-id", "cancel:review-id", "close"]

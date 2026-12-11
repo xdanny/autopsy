@@ -262,7 +262,7 @@ class QuailFlightClient:
         payload: dict[str, Any] = {"sql": sql, "id": query_id}
         if dialect is not None:
             payload["dialect"] = dialect
-        return json.loads(self._act("submit", payload))
+        return json.loads(self._act("submit", payload, timeout=30.0))
 
     def stream_batches(self, query_id: str) -> pa.RecordBatchReader:
         import pyarrow.flight as flight
@@ -373,23 +373,31 @@ def _extract_local_metrics(result: Any) -> dict[str, Any]:
 class _FlightQueryHandle:
     """Single-query Flight lifecycle coordinator ensuring cancel-before-close and at-most-once RPC."""
 
-    def __init__(self, client: QuailFlightClient) -> None:
+    def __init__(self, client: QuailFlightClient, on_cancel: Any = None) -> None:
         self.client = client
+        self._on_cancel = on_cancel
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._submitted_id: str | None = None
         self._remote_id: str | None = None
         self._cancel_requested = False
-        self._cancel_sent = False
+        self._cancelled_ids: set[str] = set()
         self._completed = False
         self._closing = False
         self._closed = False
         self._in_flight_cancels = 0
 
     def mark_submitting(self, query_id: str) -> None:
-        """Record the client-supplied query ID before submit() so lost replies can still cancel."""
+        """Record the client-supplied query ID before submit() so hung or lost replies can still cancel."""
         with self._lock:
             self._submitted_id = query_id
+
+    def _notify_cancel_hook(self) -> None:
+        if self._on_cancel is not None:
+            try:
+                self._on_cancel()
+            except Exception:
+                pass
 
     def _run_cancel(self, rid: str) -> None:
         try:
@@ -407,8 +415,12 @@ class _FlightQueryHandle:
         with self._lock:
             self._remote_id = remote_id
             if self._cancel_requested:
-                if not self._cancel_sent and not self._closing and not self._closed:
-                    self._cancel_sent = True
+                if (
+                    remote_id not in self._cancelled_ids
+                    and not self._closing
+                    and not self._closed
+                ):
+                    self._cancelled_ids.add(remote_id)
                     self._in_flight_cancels += 1
                     do_cancel = True
                 else:
@@ -422,22 +434,25 @@ class _FlightQueryHandle:
         """Synchronously record cancellation intent before dispatching any remote cancel RPC."""
         with self._lock:
             self._cancel_requested = True
+        self._notify_cancel_hook()
 
     def request_cancel(self) -> None:
-        """Request remote cancellation at most once before client close."""
+        """Request remote cancellation at most once per ID before client close (works even mid-submit)."""
         rid: str | None = None
         with self._lock:
             self._cancel_requested = True
+            target_rid = self._remote_id or self._submitted_id
             if (
-                self._remote_id is not None
+                target_rid is not None
                 and not self._completed
-                and not self._cancel_sent
+                and target_rid not in self._cancelled_ids
                 and not self._closing
                 and not self._closed
             ):
-                self._cancel_sent = True
+                self._cancelled_ids.add(target_rid)
                 self._in_flight_cancels += 1
-                rid = self._remote_id
+                rid = target_rid
+        self._notify_cancel_hook()
         if rid is not None:
             self._run_cancel(rid)
 
@@ -454,11 +469,16 @@ class _FlightQueryHandle:
             self._closing = True
             self._cancel_requested = True
             target_rid = self._remote_id or self._submitted_id
-            if target_rid is not None and not self._completed and not self._cancel_sent:
-                self._cancel_sent = True
+            if (
+                target_rid is not None
+                and not self._completed
+                and target_rid not in self._cancelled_ids
+            ):
+                self._cancelled_ids.add(target_rid)
                 rid_to_cancel = target_rid
             while self._in_flight_cancels > 0:
                 self._cond.wait()
+        self._notify_cancel_hook()
         try:
             if rid_to_cancel is not None:
                 try:
@@ -921,17 +941,23 @@ class QuailExecutor:
         # ── Mode 1: Real Quail Server over Arrow Flight gRPC (self-hosted GPU box) ──
         if self.backend_mode == "quail-flight":
             client = QuailFlightClient(self.settings.quail_endpoint or "", token=self._token())
-            handle = _FlightQueryHandle(client)
+            cancel_event = threading.Event()
+            max_buffered_batches = 4
+            buf_cond = threading.Condition()
+            buffered_batches = 0
+
+            def _wake_producer() -> None:
+                cancel_event.set()
+                with buf_cond:
+                    buf_cond.notify_all()
+
+            handle = _FlightQueryHandle(client, on_cancel=_wake_producer)
             with self._cancel_lock:
                 if query_id in self._cancel_flags:
                     handle.close()
                     return
                 self._active_flight_handles[query_id] = handle
 
-            cancel_event = threading.Event()
-            max_buffered_batches = 4
-            buf_cond = threading.Condition()
-            buffered_batches = 0
             out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
             ev_loop = asyncio.get_running_loop()
             completed = False

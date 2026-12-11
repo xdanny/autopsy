@@ -373,9 +373,10 @@ async def _await_or_exit(coro, proc: asyncio.subprocess.Process, label: str):
         await asyncio.gather(req_task, return_exceptions=True)
         raise RuntimeError(f"{label} exited unexpectedly (exit code {proc.returncode}).")
     finally:
-        if not exit_task.done():
-            exit_task.cancel()
-        await asyncio.gather(exit_task, return_exceptions=True)
+        for pending in (req_task, exit_task):
+            if not pending.done():
+                pending.cancel()
+        await asyncio.gather(req_task, exit_task, return_exceptions=True)
 
 
 class AcpAgentHarness(BaseAgentHarness):

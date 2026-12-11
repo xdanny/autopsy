@@ -1216,12 +1216,25 @@ async def test_acp_startup_failures(cfg, fake_acp, monkeypatch, mode, error):
         model_discovery_timeout_s=timeout,
     )
     harness = AcpAgentHarness(cfg, spec=spec)
-    async with asyncio.timeout(6):
-        models, message = await harness.list_models()
-        assert models == [] and error in message and "diagnostic tail" in message
-        events = [e async for e in harness.chat_stream(Store(), HarnessChatRequest("hello"))]
+    loop = asyncio.get_running_loop()
+    unhandled: list[dict] = []
+    prev_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, ctx: unhandled.append(ctx))
+    try:
+        async with asyncio.timeout(6):
+            models, message = await harness.list_models()
+            assert models == [] and error in message and "diagnostic tail" in message
+            events = [e async for e in harness.chat_stream(Store(), HarnessChatRequest("hello"))]
+        await asyncio.sleep(0)
+        import gc
+
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(prev_handler)
     assert events[-1]["type"] == "error" and error in events[-1]["error"]
     assert "diagnostic tail" in events[-1]["error"]
+    assert not unhandled, f"Unretrieved background task exceptions: {unhandled}"
 
 
 async def test_acp_permissions(cfg, fake_acp, monkeypatch):
