@@ -40,11 +40,15 @@ class Settings(BaseSettings):
     auto_pilot_limit: int = 250
     large_dataset_threshold: int = 5000
 
-    # Agent chat model (optional Anthropic / OpenAI / OpenAI-compatible key; falls back cleanly)
+    # Agent chat harness & optional model/thinking overrides (pluggable: auto, pi, codex, claude, or custom)
+    agent_harness: str = "auto"
     agent_provider: str = "auto"
     anthropic_api_key: str | None = None
     openai_api_key: str | None = None
-    agent_model: str = "claude-sonnet-4-5"
+    agent_model: str | None = None
+    agent_thinking: str | None = None
+    pi_agent_dir: str | None = None
+    agent_entry_points: bool = False
 
     # Server
     host: str = "127.0.0.1"

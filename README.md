@@ -1,6 +1,6 @@
 # autopsy
 
-`autopsy` is an interactive tool to help you find failure patterns in LLM agent traces. You read failed traces and write notes on individual turns in the UI. `autopsy` turns your notes into [Quail](https://github.com/fsdatalab/quail) queries over traces stored in [LanceDB](https://lancedb.com). Quail labels every remaining trace with open codes (i.e., short labels for single failures). `autopsy` groups open codes into axial codes (named failure categories). You can also chat with your Claude Code agent in `autopsy` to create interactive [Mosaic](https://idl.uw.edu/mosaic/) charts.
+`autopsy` is an interactive tool to help you find failure patterns in LLM agent traces. You read failed traces and write notes on individual turns in the UI. `autopsy` turns your notes into [Quail](https://github.com/fsdatalab/quail) queries over traces stored in [LanceDB](https://lancedb.com). Quail labels every remaining trace with open codes (i.e., short labels for single failures). `autopsy` groups open codes into axial codes (named failure categories). You can also chat with your preferred local agent harness (**Pi**, **Codex**, **Claude Code**, or custom registered plugins) in `autopsy` to query traces and create interactive [Mosaic](https://idl.uw.edu/mosaic/) charts.
 
 ![Traces table with turn sparklines, open codes, and axial code filters](assets/traces.png)
 
@@ -34,7 +34,7 @@ uv run --no-sync autopsy demo
 
 ![Axial codes table and cross-filtered charts](assets/axial-codes.png)
 
-4. **Build charts with Claude Code.** Ask Claude Code to create interactive [Mosaic](https://idl.uw.edu/mosaic/) charts in the **Dashboard** tab. Drag chart cards onto the dashboard to pin and reorder charts.
+4. **Build charts with your local agent harness.** Pick **Pi**, **Codex**, or **Claude Code** (and a model) in the **Dashboard** tab to inspect traces, run SQL/Quail queries, and generate interactive [Mosaic](https://idl.uw.edu/mosaic/) charts. Drag chart cards onto the dashboard to pin and reorder charts.
 
 ![Dashboard tab with agent chat and pinned Mosaic charts](assets/dashboard.png)
 
@@ -77,15 +77,31 @@ Forward port `50051` to your laptop over SSH or Tailscale. Point `autopsy` at th
 uv run --no-sync autopsy serve --quail-endpoint grpc://127.0.0.1:50051 --model qwen4-35b-a3b-fp8
 ```
 
-## Use the Claude Code Plugin
+## Local Agent Harnesses (No Claude Lock-In)
 
-Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/ea:import`, `/ea:code`, `/ea:axial`, `/ea:query`), and skills (`error-analysis`, `quail-sql-traces`):
+`autopsy` ships a pluggable `BaseAgentHarness` interface (`autopsy.agents`) with built-in adapters for **Pi** (`pi`), **Codex** (`codex`), and **Claude Code** (`claude`). When `AUTOPSY_AGENT_HARNESS=auto` (default), `autopsy` selects the first installed harness in `pi -> codex -> claude` order and lets you switch harnesses or models directly in the **Dashboard** chat header.
+
+Override defaults from the CLI or environment:
+
+```bash
+uv run --no-sync autopsy serve --agent-harness pi --agent-model google-ai-ultra/gemini-4-neon
+uv run --no-sync autopsy serve --agent-harness codex --agent-model gpt-5.4 --agent-thinking high
+uv run --no-sync autopsy serve --agent-harness claude
+```
+
+All browser-connected harnesses share the FastAPI server's live Quail/Splash executor via `autopsy-mcp` (`POST /api/v1/datasets/{dataset}/agent/sql`), so running `ea_run_sql` from Pi, Codex, or Claude never spawns duplicate local GPU/Splash workers.
+
+To register a custom harness, subclass `BaseAgentHarness` (`autopsy.agents.base`) and register it on `AgentHarnessRegistry` (or expose a Python entry point under `autopsy.agent_harnesses` and set `AUTOPSY_AGENT_ENTRY_POINTS=true`).
+
+### Terminal / Standalone MCP & Claude Code Plugin
+
+Connect any terminal MCP client directly via `uv run --no-sync autopsy mcp` (with `AUTOPSY_URL=http://127.0.0.1:8420` to drive the live browser UI), or launch Claude Code with the repository plugin:
 
 ```bash
 claude --plugin-dir /path/to/autopsy
 ```
 
-Claude Code shares the local LanceDB database and pushes live charts or trace views into any open web viewer tab.
+Any connected MCP agent shares the local LanceDB database and pushes live charts or trace views into open web viewer tabs.
 
 ## Export Data
 

@@ -26,10 +26,10 @@ from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
 from autopsy.agent import (
-    ClaudeCodeAgentRunner,
     build_charts_payload,
     propose_axial_codes_with_agent,
 )
+from autopsy.agents import AgentHarnessError, AgentManager
 from autopsy.config import (
     LOCAL_OMLX_DEFAULT_DEVICE,
     LOCAL_OMLX_DEFAULT_MODEL,
@@ -48,6 +48,7 @@ from autopsy.mosaic import MosaicDuckDBPool
 from autopsy.quail_exec import QuailExecutor, QuailUnavailableError, is_ai_sql
 from autopsy.schemas import (
     AgentChatRequest,
+    AgentSqlRequest,
     CreateAnnotationRequest,
     CreateAxialCodeRequest,
     CreateDatasetRequest,
@@ -62,7 +63,21 @@ from autopsy.schemas import (
     UpdateAnnotationRequest,
     UpdateAxialCodeRequest,
 )
+from autopsy.sql_service import execute_agent_sql
 from autopsy.store import StoreRegistry
+
+
+def _internal_server_origin(request: Request, cfg: Settings) -> str:
+    """Return a trusted loopback origin for local MCP child callbacks."""
+    host = (request.url.hostname or "").lower()
+    if host in ("127.0.0.1", "localhost", "::1"):
+        port = request.url.port
+        scheme = request.url.scheme or "http"
+        if host == "::1":
+            return f"{scheme}://[::1]:{port}" if port else f"{scheme}://[::1]"
+        return f"{scheme}://{host}:{port}" if port else f"{scheme}://{host}"
+    bind_host = "127.0.0.1" if cfg.host in ("0.0.0.0", "::", "") else cfg.host
+    return f"http://{bind_host}:{cfg.port}"
 
 
 def _serialize_rows(rows: list[dict[str, Any]], fmt: str, envelope: dict[str, Any] | None = None) -> Response:
@@ -125,7 +140,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     bus = EventBus()
     executor = QuailExecutor(cfg)
     loop = ErrorAnalysisLoop(cfg, executor, bus)
-    agent = ClaudeCodeAgentRunner(cfg, loop)
+    agent = AgentManager(cfg, loop)
     mosaic_pool = MosaicDuckDBPool()
 
     @asynccontextmanager
@@ -142,6 +157,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.executor = executor
     app.state.loop = loop
     app.state.agent = agent
+    app.state.agent_manager = agent
 
     app.add_middleware(
         CORSMiddleware,
@@ -463,7 +479,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if body.run_type in ("open_code_uncoded", "open_code_refresh"):
             mode = "uncoded_first" if body.run_type == "open_code_uncoded" else "refresh_all"
             return await loop.start_open_coding_run(
-                ds, mode=mode, limit=body.limit, dry_run=body.dry_run
+                ds,
+                mode=mode,
+                limit=body.limit,
+                dry_run=body.dry_run,
+                await_completion=body.await_completion,
             )
         if body.run_type == "axial_apply":
             return await loop.apply_axial_codes_with_quail(ds)
@@ -611,7 +631,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/agent/status")
     async def agent_status() -> dict[str, Any]:
-        return agent.status()
+        return app.state.agent_manager.status()
+
+    @app.get("/api/v1/agent/models")
+    async def agent_models(harness: str | None = None) -> dict[str, Any]:
+        try:
+            return await app.state.agent_manager.list_models(harness)
+        except AgentHarnessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.post("/api/v1/datasets/{dataset}/agent/sql")
+    async def agent_sql_endpoint(dataset: str, body: AgentSqlRequest) -> dict[str, Any]:
+        """Run DataFusion or Quail AI-SQL on behalf of a connected MCP agent using the server's live executor."""
+        ds = registry.get_dataset(dataset)
+
+        async def _publish(payload: dict[str, Any]) -> None:
+            bus.publish(dataset, "sql_progress", payload)
+
+        return await execute_agent_sql(
+            ds,
+            app.state.executor,
+            cfg,
+            dataset=dataset,
+            sql=body.sql,
+            dry_run=body.dry_run,
+            emit_progress=_publish,
+            reload_saved_connection=False,
+        )
 
     # -----------------------------------------------------------------------
     # Quail GPU Server lifecycle (connect, probe/warm, deploy & stop Modal H100)
@@ -971,20 +1017,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/datasets/{dataset}/agent/chat/stream")
     async def agent_chat_stream(dataset: str, request: Request, body: AgentChatRequest) -> StreamingResponse:
         ds = registry.get_dataset(dataset)
-        origin = str(request.base_url).rstrip("/")
+        origin = _internal_server_origin(request, cfg)
+        mgr = app.state.agent_manager
+        try:
+            prepared = await mgr.prepare_chat(
+                ds,
+                message=body.message,
+                harness=body.harness,
+                session_id=body.session_id,
+                panel_path=body.panel_path,
+                server_origin=origin,
+                model=body.model,
+                provider=body.provider,
+                thinking=body.thinking,
+            )
+        except AgentHarnessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
         async def _ndjson():
+            stream = mgr.stream_prepared(ds, prepared)
             try:
-                async for ev in agent.chat_stream(
-                    ds,
-                    message=body.message,
-                    session_id=body.session_id,
-                    panel_path=body.panel_path,
-                    server_origin=origin,
-                ):
+                async for ev in stream:
                     yield json.dumps(ev, default=str) + "\n"
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
+                yield json.dumps({"type": "error", "error": str(exc), "harness": prepared.harness_id}) + "\n"
+            finally:
+                await stream.aclose()
 
         return StreamingResponse(
             _ndjson(),

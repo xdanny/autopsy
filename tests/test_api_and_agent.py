@@ -146,3 +146,195 @@ def test_datasette_endpoints_and_agent_panel(tmp_path: Path) -> None:
     disc = client.post("/api/v1/quail/disconnect")
     assert disc.status_code == 200
     assert disc.json()["endpoint"] == ""
+
+
+def test_pluggable_agent_api_and_agent_sql_endpoints(tmp_path: Path) -> None:
+    import json
+    from typing import Any, AsyncIterator
+
+    from fake_quail import FakeQuailExecutor
+
+    from autopsy.agents.base import (
+        BaseAgentHarness,
+        HarnessCapabilities,
+        HarnessChatRequest,
+        HarnessModel,
+        HarnessStatus,
+    )
+    from autopsy.cli import _apply_agent_cli_options
+
+    cfg = Settings(storage_uri=str(tmp_path))
+    _apply_agent_cli_options(cfg, agent_harness="stub", agent_model="stub-pro", agent_thinking="high")
+    assert cfg.agent_harness == "stub"
+    assert cfg.agent_model == "stub-pro"
+    assert cfg.agent_thinking == "high"
+
+    seen_requests: list[HarnessChatRequest] = []
+
+    class _StubHarness(BaseAgentHarness):
+        harness_id = "stub"
+        display_name = "Stub Agent"
+        binary_name = "stub-cli"
+
+        def status(self) -> HarnessStatus:
+            return HarnessStatus(
+                id=self.harness_id,
+                display_name=self.display_name,
+                binary_name=self.binary_name,
+                path="/usr/local/bin/stub-cli",
+                available=True,
+                capabilities=HarnessCapabilities(thinking_selection=True, skills=True),
+            )
+
+        async def list_models(self) -> tuple[list[HarnessModel], str | None]:
+            return (
+                [
+                    HarnessModel(
+                        id="stub-pro",
+                        provider="local",
+                        label="local/stub-pro",
+                        source="discovered",
+                        thinking_levels=("low", "high"),
+                    )
+                ],
+                None,
+            )
+
+        async def chat_stream(self, store, request: HarnessChatRequest) -> AsyncIterator[dict[str, Any]]:
+            seen_requests.append(request)
+            sid = request.session_id or "stub-sess-1"
+            yield {"type": "session", "session_id": sid}
+            yield {"type": "status", "status": "working…"}
+            yield {"type": "tool", "name": "ea_run_sql", "call_id": "call-1"}
+            yield {"type": "tool_sql", "name": "ea_run_sql", "call_id": "call-1", "sql": "SELECT COUNT(*) FROM traces"}
+            yield {"type": "delta", "text": f"echo:{request.message}|ctx={request.include_context}|model={request.model}"}
+            yield {"type": "done", "session_id": sid}
+
+    class _UnavailableHarness(BaseAgentHarness):
+        harness_id = "missing_harness"
+        display_name = "Missing Harness"
+        binary_name = "no-such-bin"
+
+        def status(self) -> HarnessStatus:
+            return HarnessStatus(
+                id=self.harness_id,
+                display_name=self.display_name,
+                binary_name=self.binary_name,
+                path=None,
+                available=False,
+                reason="Binary 'no-such-bin' not found on PATH.",
+            )
+
+        async def list_models(self) -> tuple[list[HarnessModel], str | None]:
+            return ([], "unavailable")
+
+        async def chat_stream(self, store, request: HarnessChatRequest) -> AsyncIterator[dict[str, Any]]:
+            if False:
+                yield {}
+
+    app = create_app(cfg)
+    app.state.agent_manager.registry.register("stub", _StubHarness)
+    app.state.agent_manager.registry.register("missing_harness", _UnavailableHarness)
+
+    client = TestClient(app)
+    assert client.post("/api/v1/datasets/ds-a/seed-demo").status_code == 200
+    assert client.post("/api/v1/datasets/ds-b/seed-demo").status_code == 200
+
+    # Status exposes legacy + pluggable harness metadata
+    st = client.get("/api/v1/agent/status").json()
+    assert st["default_harness"] == "stub"
+    assert st["active_harness"] == "stub"
+    assert st["any_available"] is True
+    assert "claude_cli_available" in st
+    assert any(h["id"] == "stub" and h["available"] for h in st["harnesses"])
+    assert any(h["id"] == "pi" for h in st["harnesses"])
+    assert any(h["id"] == "codex" for h in st["harnesses"])
+    assert any(h["id"] == "claude" for h in st["harnesses"])
+
+    # Models endpoint
+    m_ok = client.get("/api/v1/agent/models", params={"harness": "stub"})
+    assert m_ok.status_code == 200
+    assert m_ok.json()["models"][0]["id"] == "stub-pro"
+
+    assert client.get("/api/v1/agent/models", params={"harness": "does_not_exist"}).status_code == 400
+    assert client.get("/api/v1/agent/models", params={"harness": "missing_harness"}).status_code == 503
+
+    # Pre-flight validation before streaming
+    assert (
+        client.post("/api/v1/datasets/ds-a/agent/chat/stream", json={"message": "hi", "harness": "nope"}).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/api/v1/datasets/ds-a/agent/chat/stream",
+            json={"message": "hi", "harness": "missing_harness"},
+        ).status_code
+        == 503
+    )
+
+    # Turn 1: fresh chat
+    r1 = client.post(
+        "/api/v1/datasets/ds-a/agent/chat/stream",
+        json={"message": "hello", "harness": "stub", "model": "stub-pro", "provider": "local"},
+    )
+    assert r1.status_code == 200
+    events1 = [json.loads(line) for line in r1.text.strip().splitlines() if line.strip()]
+    assert events1[0]["type"] == "session"
+    assert events1[0]["session_id"] == "stub-sess-1"
+    assert events1[0]["harness"] == "stub"
+    assert any(e["type"] == "tool_sql" and e.get("call_id") == "call-1" for e in events1)
+    assert any(e["type"] == "delta" and "ctx=True" in e["text"] for e in events1)
+    assert events1[-1]["type"] == "done"
+
+    # Turn 2: resumed chat skips first-turn context
+    r2 = client.post(
+        "/api/v1/datasets/ds-a/agent/chat/stream",
+        json={"message": "follow up", "harness": "stub", "session_id": "stub-sess-1"},
+    )
+    assert r2.status_code == 200
+    events2 = [json.loads(line) for line in r2.text.strip().splitlines() if line.strip()]
+    assert any(e["type"] == "delta" and "ctx=False" in e["text"] for e in events2)
+    assert len(seen_requests) == 2
+
+    # Session conflict: same session on different dataset returns 409
+    r_conflict = client.post(
+        "/api/v1/datasets/ds-b/agent/chat/stream",
+        json={"message": "wrong ds", "harness": "stub", "session_id": "stub-sess-1"},
+    )
+    assert r_conflict.status_code == 409
+
+    # Server-owned agent SQL endpoint (plain DataFusion + Quail AI-SQL)
+    sql_df = client.post(
+        "/api/v1/datasets/ds-a/agent/sql",
+        json={"sql": "SELECT COUNT(*) AS n FROM traces"},
+    )
+    assert sql_df.status_code == 200
+    assert sql_df.json()["engine"] == "datafusion"
+    assert sql_df.json()["rows"][0]["n"] == 60
+
+    # Swap server executor with FakeQuailExecutor to test AI-SQL path + SSE progress without GPU
+    app.state.executor = FakeQuailExecutor(cfg)
+    sql_dry = client.post(
+        "/api/v1/datasets/ds-a/agent/sql",
+        json={"sql": "SELECT trace_id FROM traces WHERE AI.IF(PROMPT('fail? {0}', behavior_text))", "dry_run": True},
+    )
+    assert sql_dry.status_code == 200
+    assert sql_dry.json()["engine"] == "quail"
+    assert "explain" in sql_dry.json()
+
+    q_events = app.state.bus.subscribe("ds-a")
+    try:
+        sql_live = client.post(
+            "/api/v1/datasets/ds-a/agent/sql",
+            json={"sql": "SELECT trace_id, AI.MAP(behavior_text, 'label', 16) AS open_code FROM traces LIMIT 5"},
+        )
+        assert sql_live.status_code == 200
+        live_body = sql_live.json()
+        assert live_body["engine"] == "quail"
+        assert "summary" in live_body
+        seen_bus: list[dict[str, Any]] = []
+        while not q_events.empty():
+            seen_bus.append(q_events.get_nowait())
+        assert any(ev["event"] == "sql_progress" and ev["data"].get("status") == "done" for ev in seen_bus)
+    finally:
+        app.state.bus.unsubscribe("ds-a", q_events)
