@@ -828,8 +828,10 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
     early_handle = _FlightQueryHandle(early_client)  # type: ignore[arg-type]
     orig_wait = early_handle._cond.wait
     wait_entered = threading.Event()
+    wait_timeouts: list[float | None] = []
 
     def _tracked_wait(timeout: float | None = None) -> bool:
+        wait_timeouts.append(timeout)
         wait_entered.set()
         return orig_wait(timeout=timeout)
 
@@ -838,13 +840,16 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
     t_submit.start()
     assert early_submit_started.wait(timeout=5.0)
     # Start early cancel while server has NOT registered yet, then confirm wait() entry and fire
-    # repeated mark_cancel_requested() wakes: wait_for() must preserve backoff (still only 1 attempt).
+    # repeated mark_cancel_requested() wakes: wait_for() must re-enter wait() after every wakeup
+    # (including the 4th) with decreasing remaining timeout and STILL only 1 cancel attempt.
     t_early_cancel = threading.Thread(target=early_handle.request_cancel)
     t_early_cancel.start()
     for _ in range(4):
         assert wait_entered.wait(timeout=2.0)
         wait_entered.clear()
         early_handle.mark_cancel_requested()
+    assert wait_entered.wait(timeout=2.0), "Worker failed to re-enter wait() after 4th wakeup"
+    assert len(wait_timeouts) >= 5
     assert retry_events == ["cancel:not_found:early-q"], (
         f"Spurious wakes exhausted retry budget early: {retry_events}"
     )
