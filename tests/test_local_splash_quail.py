@@ -213,3 +213,60 @@ def test_connect_splash_rejected_when_unregistered(tmp_path) -> None:
             r = client.post("/api/v1/quail/connect", json={"endpoint": "local://splash", "warm": False})
             assert r.status_code == 400
             assert "splash" in r.json()["detail"].lower()
+
+
+def test_demo_forwards_splash_max_concurrent_without_option_info(tmp_path, monkeypatch) -> None:
+    from typer.testing import CliRunner
+
+    from autopsy import cli
+
+    captured: dict = {}
+
+    def _fake_serve(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(cli, "serve", _fake_serve)
+    runner = CliRunner()
+    res = runner.invoke(
+        cli.app,
+        [
+            "demo",
+            "--offline-synthetic",
+            "--storage",
+            str(tmp_path),
+            "--backend",
+            "splash",
+            "--splash-max-concurrent",
+            "2",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert captured["backend"] == "splash"
+    assert captured["splash_max_concurrent"] == 2
+    assert isinstance(captured["splash_max_concurrent"], int)
+
+
+def test_superseded_splash_probe_does_not_warm_wrong_backend(tmp_path) -> None:
+    cfg = Settings(storage_uri=str(tmp_path), quail_backend="splash")
+    ex = QuailExecutor(cfg)
+    gen, _snap = ex.reconfigure(lambda: setattr(cfg, "quail_backend", "splash"))
+    # Simulate a concurrent remote connect bumping generation before probe runs
+    ex.reconfigure(
+        lambda: (
+            setattr(cfg, "quail_backend", "quail"),
+            setattr(cfg, "quail_endpoint", "https://example.modal.run"),
+        )
+    )
+    probe = ex.probe_splash_warm(expected_generation=gen)
+    assert probe["ok"] is False
+    assert probe["superseded"] is True
+
+
+def test_status_and_health_reflect_env_splash_lanes(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "2")
+    cfg = Settings(storage_uri=str(tmp_path), quail_backend="splash")
+    app = create_app(cfg)
+    with TestClient(app) as client:
+        assert client.get("/api/health").json()["splash_max_concurrent"] == 2
+        assert client.get("/api/v1/quail/status").json()["splash_max_concurrent"] == 2
+

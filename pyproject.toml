@@ -34,7 +34,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-quail-engine = { git = "https://github.com/fsdatalab/quail.git", branch = "main" }
+quail-engine = { git = "https://github.com/xdanny/quail.git", branch = "feat/splash-native-backend" }
 
 [project.scripts]
 autopsy = "autopsy.cli:app"

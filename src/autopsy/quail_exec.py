@@ -382,6 +382,20 @@ class QuailExecutor:
         self._cancel_flags: set[str] = set()
         self._worker_lock = threading.Lock()
         self._active_local_conn: tuple[Any, ...] | None = None
+        self._config_generation: int = 0
+
+    def effective_splash_max_concurrent(self) -> int:
+        """Return effective Splash lane count (1..8) from settings, env, or default."""
+        val = getattr(self.settings, "splash_max_concurrent", None)
+        if val is not None:
+            return min(8, max(1, int(val)))
+        raw = os.environ.get("QUAIL_SPLASH_MAX_CONCURRENT")
+        if raw is not None and raw.strip():
+            try:
+                return min(8, max(1, int(raw.strip())))
+            except ValueError:
+                pass
+        return 4
 
     def _local_backend_name(self) -> str:
         return (getattr(self.settings, "quail_backend", None) or "quail").strip() or "quail"
@@ -500,7 +514,7 @@ class QuailExecutor:
             backend=backend_name,
         )
 
-    def probe_splash_warm(self) -> dict[str, Any]:
+    def probe_splash_warm(self, *, expected_generation: int | None = None) -> dict[str, Any]:
         """Warm and verify direct Splash native execution with a real 1-row AI.IF score query."""
         import quail
 
@@ -511,7 +525,21 @@ class QuailExecutor:
             "WHERE AI.IF(PROMPT('{0} Does this text say yes?', d.body));"
         )
         with self._worker_lock:
+            if expected_generation is not None and expected_generation != self._config_generation:
+                return {
+                    "ok": False,
+                    "superseded": True,
+                    "error": "Connection changed before Splash warm probe ran.",
+                }
+            if self.backend_mode != "quail-local" or self._local_backend_name() != "splash":
+                return {
+                    "ok": False,
+                    "superseded": True,
+                    "error": f"Active backend is now {self.backend_mode} ({self._local_backend_name()}), not splash.",
+                }
             cfg = self._build_engine_config()
+            model_name = self.settings.quail_model
+            device_name = self.settings.quail_device
             with quail.Session(config=cfg) as session:
                 session.register("probe_docs", probe_tbl, id_col="doc_id")
                 result = session.sql(probe_sql).run()
@@ -519,9 +547,9 @@ class QuailExecutor:
                 metrics = _extract_local_metrics(result)
         return {
             "ok": True,
-            "backend": self._local_backend_name(),
-            "model": self.settings.quail_model,
-            "device": self.settings.quail_device,
+            "backend": "splash",
+            "model": model_name,
+            "device": device_name,
             "matched_rows": len(rows),
             "wall_s": round(time.monotonic() - t0, 3),
             "metrics": metrics,
@@ -533,12 +561,23 @@ class QuailExecutor:
             self._close_quail_backend_state()
             self._active_local_conn = None
 
-    def reconfigure(self, apply_fn: Any) -> None:
+    def reconfigure(self, apply_fn: Any) -> tuple[int, dict[str, Any]]:
         """Atomically mutate Quail settings and release cached local backends under the worker lock."""
         with self._worker_lock:
             self._close_quail_backend_state()
             self._active_local_conn = None
             apply_fn()
+            self._config_generation += 1
+            snapshot = {
+                "backend": self.backend_mode,
+                "quail_backend": self.settings.quail_backend,
+                "endpoint": self.settings.quail_endpoint or "",
+                "omlx_base_url": self.settings.omlx_base_url or "",
+                "splash_max_concurrent": self.effective_splash_max_concurrent(),
+                "model": self.settings.quail_model,
+                "device": self.settings.quail_device,
+            }
+            return self._config_generation, snapshot
 
     def close_local_session(self) -> None:
         self.reset_local_backend()
@@ -863,9 +902,14 @@ class QuailExecutor:
             use_request_backend = self.is_request_backend
 
             if use_request_backend:
-                def _run_request_isolated() -> tuple[list[list[dict[str, Any]]], dict[str, Any]]:
+                def _run_request_isolated() -> tuple[list[list[dict[str, Any]]], dict[str, Any], tuple[str, str, str]]:
                     with self._worker_lock:
                         cfg = self._build_engine_config()
+                        actual_meta = (
+                            self._local_backend_name(),
+                            self.settings.quail_model,
+                            self.settings.quail_device,
+                        )
                         with quail.Session(config=cfg) as session:
                             for name, tbl in tables.items():
                                 id_col = _table_id_col(tbl) or ""
@@ -884,11 +928,11 @@ class QuailExecutor:
                                         batches_out.append(raw)
                             finally:
                                 reader.close()
-                            return batches_out, metrics_out
+                            return batches_out, metrics_out, actual_meta
 
                 if self.is_cancelled(query_id):
                     return
-                batches, report_metrics = await asyncio.to_thread(_run_request_isolated)
+                batches, report_metrics, (engine_backend, model_name, device_name) = await asyncio.to_thread(_run_request_isolated)
                 if self.is_cancelled(query_id):
                     return
                 emitted_any = False

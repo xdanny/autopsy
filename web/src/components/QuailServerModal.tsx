@@ -295,8 +295,11 @@ export function QuailServerModal({
                   onChange={(e) => setSplashLanes(Number(e.target.value))}
                   style={{ width: "100%" }}
                 >
-                  <option value={4}>4 lanes (default)</option>
-                  <option value={8}>8 lanes (max)</option>
+                  {[1, 2, 3, 4, 5, 6, 7, 8].map((n) => (
+                    <option key={n} value={n}>
+                      {n === 4 ? "4 lanes (default)" : n === 8 ? "8 lanes (max)" : `${n} lane${n === 1 ? "" : "s"}`}
+                    </option>
+                  ))}
                 </select>
               </label>
             ) : (

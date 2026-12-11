@@ -7,7 +7,6 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 LOCAL_OMLX_DEFAULT_MODEL = "qwen4-35b-oq6e-mtp"
 LOCAL_OMLX_DEFAULT_DEVICE = "apple-m5-pro-64gb"
 LOCAL_OMLX_DEFAULT_URL = "http://127.0.0.1:8000"

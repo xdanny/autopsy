@@ -35,7 +35,6 @@ from autopsy.config import (
     LOCAL_OMLX_DEFAULT_MODEL,
     LOCAL_OMLX_DEFAULT_URL,
     LOCAL_OMLX_MODELS,
-    LOCAL_SPLASH_DEFAULT_CONCURRENCY,
     Settings,
     clear_connection,
     get_settings,
@@ -165,7 +164,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "quail_backend": cfg.quail_backend,
             "quail_endpoint": cfg.quail_endpoint or "",
             "omlx_base_url": cfg.omlx_base_url or "",
-            "splash_max_concurrent": cfg.splash_max_concurrent or LOCAL_SPLASH_DEFAULT_CONCURRENCY,
+            "splash_max_concurrent": executor.effective_splash_max_concurrent(),
             "quail_model": cfg.quail_model,
             "quail_device": cfg.quail_device,
         }
@@ -647,7 +646,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "quail_backend": cfg.quail_backend,
             "endpoint": cfg.quail_endpoint or "",
             "omlx_base_url": cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL,
-            "splash_max_concurrent": cfg.splash_max_concurrent or LOCAL_SPLASH_DEFAULT_CONCURRENCY,
+            "splash_max_concurrent": executor.effective_splash_max_concurrent(),
             "local_backends": executor.registered_local_backends(),
             "local_models": list(LOCAL_OMLX_MODELS),
             "model": cfg.quail_model,
@@ -682,22 +681,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if body.splash_max_concurrent is not None:
                     cfg.splash_max_concurrent = int(body.splash_max_concurrent)
 
-            await asyncio.to_thread(executor.reconfigure, _apply_splash)
+            gen, snap = await asyncio.to_thread(executor.reconfigure, _apply_splash)
             save_connection(cfg)
 
             probe: dict[str, Any] = {"ok": True, "detail": "configured"}
             if body.warm:
                 try:
-                    probe = await asyncio.to_thread(executor.probe_splash_warm)
+                    probe = await asyncio.to_thread(
+                        executor.probe_splash_warm, expected_generation=gen
+                    )
                 except Exception as exc:
                     probe = {"ok": False, "error": str(exc)}
             return {
-                "backend": executor.backend_mode,
-                "quail_backend": cfg.quail_backend,
-                "endpoint": cfg.quail_endpoint or "",
-                "splash_max_concurrent": cfg.splash_max_concurrent or LOCAL_SPLASH_DEFAULT_CONCURRENCY,
-                "model": cfg.quail_model,
-                "device": cfg.quail_device,
+                "backend": snap["backend"],
+                "quail_backend": snap["quail_backend"],
+                "endpoint": snap["endpoint"],
+                "splash_max_concurrent": snap["splash_max_concurrent"],
+                "model": snap["model"],
+                "device": snap["device"],
                 "probe": probe,
             }
 
@@ -714,25 +715,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 cfg.quail_model = (body.model or LOCAL_OMLX_DEFAULT_MODEL).strip()
                 cfg.quail_device = (body.device or LOCAL_OMLX_DEFAULT_DEVICE).strip()
 
-            await asyncio.to_thread(executor.reconfigure, _apply_omlx)
+            _gen, snap = await asyncio.to_thread(executor.reconfigure, _apply_omlx)
             save_connection(cfg)
 
             probe: dict[str, Any] = {"ok": True, "detail": "configured"}
             if body.warm:
                 try:
                     async with httpx.AsyncClient(timeout=15.0) as http:
-                        r = await http.get(f"{cfg.omlx_base_url}/health")
+                        r = await http.get(f"{snap['omlx_base_url']}/health")
                         r.raise_for_status()
                         probe = {"ok": True, "health": r.json()}
                 except Exception as exc:
                     probe = {"ok": False, "error": str(exc)}
             return {
-                "backend": executor.backend_mode,
-                "quail_backend": cfg.quail_backend,
-                "endpoint": cfg.quail_endpoint or "",
-                "omlx_base_url": cfg.omlx_base_url,
-                "model": cfg.quail_model,
-                "device": cfg.quail_device,
+                "backend": snap["backend"],
+                "quail_backend": snap["quail_backend"],
+                "endpoint": snap["endpoint"],
+                "omlx_base_url": snap["omlx_base_url"],
+                "model": snap["model"],
+                "device": snap["device"],
                 "probe": probe,
             }
 
@@ -751,7 +752,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if body.device:
                 cfg.quail_device = body.device.strip()
 
-        await asyncio.to_thread(executor.reconfigure, _apply_remote)
+        _gen, snap = await asyncio.to_thread(executor.reconfigure, _apply_remote)
         save_connection(cfg)
 
         probe: dict[str, Any] = {"ok": True, "detail": "configured"}
@@ -782,11 +783,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 probe = {"ok": False, "error": str(exc)}
 
         return {
-            "backend": executor.backend_mode,
-            "quail_backend": cfg.quail_backend,
-            "endpoint": cfg.quail_endpoint,
-            "model": cfg.quail_model,
-            "device": cfg.quail_device,
+            "backend": snap["backend"],
+            "quail_backend": snap["quail_backend"],
+            "endpoint": snap["endpoint"],
+            "model": snap["model"],
+            "device": snap["device"],
             "probe": probe,
         }
 
@@ -824,14 +825,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             body = await request.json()
         except Exception:
             body = {}
-        if body.get("token"):
-            cfg.quail_server_token = str(body["token"]).strip()
-        elif not cfg.quail_server_token:
-            cfg.quail_server_token = secrets.token_urlsafe(24)
-        if body.get("model"):
-            cfg.quail_model = str(body["model"]).strip()
-
-        token = cfg.quail_server_token
+        token = (
+            str(body["token"]).strip()
+            if body.get("token")
+            else (cfg.quail_server_token or secrets.token_urlsafe(24))
+        )
+        deploy_model = str(body["model"]).strip() if body.get("model") else None
         modal_state["status"] = "deploying"
         modal_state["logs"] = [f"Configuring Modal secret `{modal_secret_name}`…"]
         modal_state["url"] = ""
@@ -894,8 +893,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     modal_state["error"] = "Deploy finished but no https://...modal.run URL was found in output."
                     return
 
-                cfg.quail_endpoint = found_url
-                cfg.quail_server_token = token
+                def _apply_modal() -> None:
+                    cfg.quail_backend = "quail"
+                    cfg.quail_endpoint = found_url
+                    cfg.quail_server_token = token
+                    if deploy_model:
+                        cfg.quail_model = deploy_model
+                    if cfg.quail_device.startswith("apple-"):
+                        cfg.quail_device = "h100-sxm"
+
+                await asyncio.to_thread(executor.reconfigure, _apply_modal)
                 save_connection(cfg)
                 modal_state["status"] = "warming"
                 modal_state["logs"].append(f"Connected to {found_url} — warming H100 container & verifying auth…")

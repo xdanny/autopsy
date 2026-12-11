@@ -268,6 +268,7 @@ def demo(
             quail_endpoint=cfg.quail_endpoint,
             backend=cfg.quail_backend,
             omlx_url=cfg.omlx_base_url,
+            splash_max_concurrent=cfg.splash_max_concurrent,
             model=cfg.quail_model,
             device=cfg.quail_device,
         )
