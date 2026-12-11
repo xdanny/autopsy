@@ -12,6 +12,7 @@ import secrets
 import shutil
 import sys
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,7 @@ from autopsy.config import (
     LOCAL_OMLX_DEFAULT_MODEL,
     LOCAL_OMLX_DEFAULT_URL,
     LOCAL_OMLX_MODELS,
+    LOCAL_SPLASH_DEFAULT_CONCURRENCY,
     Settings,
     clear_connection,
     get_settings,
@@ -127,7 +129,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     agent = ClaudeCodeAgentRunner(cfg, loop)
     mosaic_pool = MosaicDuckDBPool()
 
-    app = FastAPI(title="autopsy", version="0.1.0")
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(executor.reset_local_backend)
+
+    app = FastAPI(title="autopsy", version="0.1.0", lifespan=_lifespan)
     app.state.settings = cfg
     app.state.registry = registry
     app.state.bus = bus
@@ -156,6 +165,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "quail_backend": cfg.quail_backend,
             "quail_endpoint": cfg.quail_endpoint or "",
             "omlx_base_url": cfg.omlx_base_url or "",
+            "splash_max_concurrent": cfg.splash_max_concurrent or LOCAL_SPLASH_DEFAULT_CONCURRENCY,
             "quail_model": cfg.quail_model,
             "quail_device": cfg.quail_device,
         }
@@ -637,6 +647,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "quail_backend": cfg.quail_backend,
             "endpoint": cfg.quail_endpoint or "",
             "omlx_base_url": cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL,
+            "splash_max_concurrent": cfg.splash_max_concurrent or LOCAL_SPLASH_DEFAULT_CONCURRENCY,
+            "local_backends": executor.registered_local_backends(),
             "local_models": list(LOCAL_OMLX_MODELS),
             "model": cfg.quail_model,
             "device": cfg.quail_device,
@@ -656,18 +668,53 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         req_backend = (body.backend or "").strip().lower()
         ep = body.endpoint.strip().rstrip("/")
 
+        if req_backend == "splash" or ep == "local://splash":
+            if executor._get_registered_backend("splash") is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Quail backend 'splash' is not registered in the installed quail package.",
+                )
+            def _apply_splash() -> None:
+                cfg.quail_endpoint = None
+                cfg.quail_backend = "splash"
+                cfg.quail_model = (body.model or LOCAL_OMLX_DEFAULT_MODEL).strip()
+                cfg.quail_device = (body.device or LOCAL_OMLX_DEFAULT_DEVICE).strip()
+                if body.splash_max_concurrent is not None:
+                    cfg.splash_max_concurrent = int(body.splash_max_concurrent)
+
+            await asyncio.to_thread(executor.reconfigure, _apply_splash)
+            save_connection(cfg)
+
+            probe: dict[str, Any] = {"ok": True, "detail": "configured"}
+            if body.warm:
+                try:
+                    probe = await asyncio.to_thread(executor.probe_splash_warm)
+                except Exception as exc:
+                    probe = {"ok": False, "error": str(exc)}
+            return {
+                "backend": executor.backend_mode,
+                "quail_backend": cfg.quail_backend,
+                "endpoint": cfg.quail_endpoint or "",
+                "splash_max_concurrent": cfg.splash_max_concurrent or LOCAL_SPLASH_DEFAULT_CONCURRENCY,
+                "model": cfg.quail_model,
+                "device": cfg.quail_device,
+                "probe": probe,
+            }
+
         if req_backend == "omlx" or ep == "local://omlx":
             if executor._get_registered_backend("omlx") is None:
                 raise HTTPException(
                     status_code=400,
                     detail="Quail backend 'omlx' is not registered in the installed quail package.",
                 )
-            cfg.quail_endpoint = None
-            cfg.quail_backend = "omlx"
-            cfg.omlx_base_url = (body.omlx_base_url or cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL).strip().rstrip("/")
-            cfg.quail_model = (body.model or LOCAL_OMLX_DEFAULT_MODEL).strip()
-            cfg.quail_device = (body.device or LOCAL_OMLX_DEFAULT_DEVICE).strip()
-            await asyncio.to_thread(executor.reset_local_backend)
+            def _apply_omlx() -> None:
+                cfg.quail_endpoint = None
+                cfg.quail_backend = "omlx"
+                cfg.omlx_base_url = (body.omlx_base_url or cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL).strip().rstrip("/")
+                cfg.quail_model = (body.model or LOCAL_OMLX_DEFAULT_MODEL).strip()
+                cfg.quail_device = (body.device or LOCAL_OMLX_DEFAULT_DEVICE).strip()
+
+            await asyncio.to_thread(executor.reconfigure, _apply_omlx)
             save_connection(cfg)
 
             probe: dict[str, Any] = {"ok": True, "detail": "configured"}
@@ -692,17 +739,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not (ep.startswith("http://") or ep.startswith("https://") or ep.startswith("grpc://") or ep.startswith("grpc+tls://")):
             raise HTTPException(
                 status_code=400,
-                detail="Endpoint must start with https://, http://, grpc://, or grpc+tls:// (or pass backend='omlx')",
+                detail="Endpoint must start with https://, http://, grpc://, or grpc+tls:// (or pass backend='splash' or backend='omlx')",
             )
-        cfg.quail_backend = req_backend or "quail"
-        cfg.quail_endpoint = ep
-        if body.token is not None and body.token.strip():
-            cfg.quail_server_token = body.token.strip()
-        if body.model:
-            cfg.quail_model = body.model.strip()
-        if body.device:
-            cfg.quail_device = body.device.strip()
-        await asyncio.to_thread(executor.reset_local_backend)
+        def _apply_remote() -> None:
+            cfg.quail_backend = req_backend or "quail"
+            cfg.quail_endpoint = ep
+            if body.token is not None and body.token.strip():
+                cfg.quail_server_token = body.token.strip()
+            if body.model:
+                cfg.quail_model = body.model.strip()
+            if body.device:
+                cfg.quail_device = body.device.strip()
+
+        await asyncio.to_thread(executor.reconfigure, _apply_remote)
         save_connection(cfg)
 
         probe: dict[str, Any] = {"ok": True, "detail": "configured"}
@@ -743,9 +792,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/quail/disconnect")
     async def quail_disconnect() -> dict[str, Any]:
-        cfg.quail_endpoint = None
-        cfg.quail_backend = "quail"
-        await asyncio.to_thread(executor.reset_local_backend)
+        def _clear() -> None:
+            cfg.quail_endpoint = None
+            cfg.quail_backend = "quail"
+
+        await asyncio.to_thread(executor.reconfigure, _clear)
         clear_connection(cfg)
         return {
             "backend": executor.backend_mode,

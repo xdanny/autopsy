@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.table import Table
 
 from autopsy.config import (
+    LOCAL_APPLE_BACKENDS,
     LOCAL_OMLX_DEFAULT_DEVICE,
     LOCAL_OMLX_DEFAULT_MODEL,
     get_settings,
@@ -34,6 +35,7 @@ def _apply_quail_cli_options(
     omlx_url: Optional[str],
     model: Optional[str],
     device: Optional[str],
+    splash_max_concurrent: Optional[int] = None,
 ) -> None:
     if storage:
         cfg.storage_uri = storage
@@ -44,20 +46,24 @@ def _apply_quail_cli_options(
     if omlx_url:
         cfg.omlx_base_url = omlx_url
         cfg.model_fields_set.add("omlx_base_url")
+    if splash_max_concurrent is not None:
+        cfg.splash_max_concurrent = splash_max_concurrent
+        cfg.model_fields_set.add("splash_max_concurrent")
     if backend:
         cfg.quail_backend = backend.strip()
         cfg.model_fields_set.add("quail_backend")
         if cfg.quail_backend != "quail" and not quail_endpoint:
             cfg.quail_endpoint = None
+    is_local_apple = cfg.quail_backend in LOCAL_APPLE_BACKENDS
     if model:
         cfg.quail_model = model
         cfg.model_fields_set.add("quail_model")
-    elif cfg.quail_backend == "omlx" and cfg.quail_model == "qwen4-35b-a3b-fp8":
+    elif is_local_apple and cfg.quail_model == "qwen4-35b-a3b-fp8":
         cfg.quail_model = LOCAL_OMLX_DEFAULT_MODEL
     if device:
         cfg.quail_device = device
         cfg.model_fields_set.add("quail_device")
-    elif cfg.quail_backend == "omlx" and cfg.quail_device == "h100-sxm":
+    elif is_local_apple and cfg.quail_device == "h100-sxm":
         cfg.quail_device = LOCAL_OMLX_DEFAULT_DEVICE
 
 
@@ -67,10 +73,11 @@ def serve(
     port: int = typer.Option(8420, help="Bind port"),
     storage: Optional[str] = typer.Option(None, help="LanceDB storage root (local path or s3://...)"),
     quail_endpoint: Optional[str] = typer.Option(None, help="Remote/Modal quail-server gRPC or HTTP endpoint"),
-    backend: Optional[str] = typer.Option(None, help="Local Quail backend ('quail' for CUDA, 'omlx' for local Apple Silicon open models)"),
+    backend: Optional[str] = typer.Option(None, help="Local Quail backend ('splash' direct native, 'omlx' local server, or 'quail' CUDA)"),
     omlx_url: Optional[str] = typer.Option(None, help="Local oMLX server URL (default http://127.0.0.1:8000)"),
-    model: Optional[str] = typer.Option(None, help="Quail model name (default: qwen4-35b-oq6e-mtp for omlx, qwen4-35b-a3b-fp8 for quail)"),
-    device: Optional[str] = typer.Option(None, help="Quail device spec (default: apple-m5-pro-64gb for omlx, h100-sxm for quail)"),
+    splash_max_concurrent: Optional[int] = typer.Option(None, min=1, max=8, help="Concurrent lanes for direct Splash native backend (1..8)"),
+    model: Optional[str] = typer.Option(None, help="Quail model name (default: qwen4-35b-oq6e-mtp for splash/omlx, qwen4-35b-a3b-fp8 for quail)"),
+    device: Optional[str] = typer.Option(None, help="Quail device spec (default: apple-m5-pro-64gb for splash/omlx, h100-sxm for quail)"),
 ) -> None:
     """Start the autopsy web UI and Datasette-style API server."""
     cfg = get_settings()
@@ -82,13 +89,14 @@ def serve(
         omlx_url=omlx_url,
         model=model,
         device=device,
+        splash_max_concurrent=splash_max_concurrent,
     )
 
     console.print(f"[bold red]autopsy[/bold red] serving on http://{host}:{port}")
     console.print(f"  LanceDB storage : {cfg.storage_uri}")
     exec_label = (
         cfg.quail_endpoint
-        or (f"local Quail ({cfg.quail_backend})" if cfg.quail_backend != "quail" else "local GPU auto-detect (set --backend omlx or --quail-endpoint)")
+        or (f"local Quail ({cfg.quail_backend})" if cfg.quail_backend != "quail" else "local GPU auto-detect (set --backend splash, --backend omlx, or --quail-endpoint)")
     )
     console.print(f"  Quail execution : {exec_label} ({cfg.quail_model} on {cfg.quail_device})")
 
@@ -136,11 +144,17 @@ def demo(
     ),
     backend: Optional[str] = typer.Option(
         None,
-        help="Local Quail backend ('quail' for CUDA, 'omlx' for local Apple Silicon open models)",
+        help="Local Quail backend ('splash' direct native, 'omlx' local server, or 'quail' CUDA)",
     ),
     omlx_url: Optional[str] = typer.Option(
         None,
         help="Local oMLX server URL (default http://127.0.0.1:8000)",
+    ),
+    splash_max_concurrent: Optional[int] = typer.Option(
+        None,
+        min=1,
+        max=8,
+        help="Concurrent lanes for direct Splash native backend (1..8)",
     ),
     model: Optional[str] = typer.Option(None, help="Quail model name"),
     device: Optional[str] = typer.Option(None, help="Quail device spec"),
@@ -156,6 +170,7 @@ def demo(
         omlx_url=omlx_url,
         model=model,
         device=device,
+        splash_max_concurrent=splash_max_concurrent,
     )
     reg = StoreRegistry(cfg.storage_uri)
     ds = reg.create_dataset(dataset)

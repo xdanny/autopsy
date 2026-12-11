@@ -6,6 +6,8 @@ interface QuailStatus {
   quail_backend?: string;
   endpoint: string;
   omlx_base_url?: string;
+  splash_max_concurrent?: number;
+  local_backends?: string[];
   local_models?: string[];
   model: string;
   device: string;
@@ -31,7 +33,9 @@ export function QuailServerModal({
 }) {
   const [status, setStatus] = useState<QuailStatus | null>(null);
   const [endpoint, setEndpoint] = useState("");
+  const [localEngine, setLocalEngine] = useState<"splash" | "omlx">("splash");
   const [omlxUrl, setOmlxUrl] = useState("http://127.0.0.1:8000");
+  const [splashLanes, setSplashLanes] = useState(4);
   const [localModel, setLocalModel] = useState("qwen4-35b-oq6e-mtp");
   const [token, setToken] = useState("");
   const [model, setModel] = useState("qwen4-35b-a3b-fp8");
@@ -43,7 +47,13 @@ export function QuailServerModal({
     setStatus(st);
     setModel((prev) => prev || st.model);
     if (st.omlx_base_url) setOmlxUrl(st.omlx_base_url);
-    if (st.quail_backend === "omlx" && st.model) setLocalModel(st.model);
+    if (st.splash_max_concurrent) setSplashLanes(st.splash_max_concurrent);
+    if (st.quail_backend === "splash" || st.quail_backend === "omlx") {
+      setLocalEngine(st.quail_backend);
+      if (st.model) setLocalModel(st.model);
+    } else if (st.local_backends?.length && !st.local_backends.includes("splash") && st.local_backends.includes("omlx")) {
+      setLocalEngine("omlx");
+    }
     if (st.endpoint) setEndpoint((prev) => prev || st.endpoint);
     return st;
   };
@@ -103,19 +113,32 @@ export function QuailServerModal({
     }
   };
 
-  const handleConnectOmlx = async () => {
+  const handleConnectLocal = async () => {
     setBusy(true);
-    setMsg(`Connecting local Quail (omlx) with ${localModel}…`);
+    setMsg(`Connecting local Quail (${localEngine}) with ${localModel}…`);
     try {
-      const res = await api.connectQuail({
-        backend: "omlx",
-        omlx_base_url: omlxUrl.trim() || "http://127.0.0.1:8000",
-        model: localModel,
-        device: "apple-m5-pro-64gb",
-        warm: true,
-      });
+      const res =
+        localEngine === "splash"
+          ? await api.connectQuail({
+              backend: "splash",
+              splash_max_concurrent: splashLanes,
+              model: localModel,
+              device: "apple-m5-pro-64gb",
+              warm: true,
+            })
+          : await api.connectQuail({
+              backend: "omlx",
+              omlx_base_url: omlxUrl.trim() || "http://127.0.0.1:8000",
+              model: localModel,
+              device: "apple-m5-pro-64gb",
+              warm: true,
+            });
       if (res.probe && !res.probe.ok) {
-        setMsg(`Saved local oMLX (${res.model}), but health probe returned: ${res.probe.error}`);
+        setMsg(`Saved local ${localEngine} (${res.model}), but warm probe returned: ${res.probe.error}`);
+      } else if (localEngine === "splash") {
+        setMsg(
+          `Connected direct Splash native · ${res.model} (${res.splash_max_concurrent ?? splashLanes} lanes)`,
+        );
       } else {
         setMsg(`Connected local Quail (omlx) · ${res.model} @ ${res.omlx_base_url}`);
       }
@@ -217,18 +240,33 @@ export function QuailServerModal({
           </button>
         </div>
 
-        {/* Option 0: Local Open Models via oMLX */}
+        {/* Option 0: Local Open Models on Apple Silicon (Direct Splash Native or oMLX HTTP) */}
         <div className="filter-box" style={{ marginBottom: 14, background: "var(--subtle)" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
-            <strong style={{ fontSize: 13.5 }}>Local Open Models (oMLX · Apple Silicon)</strong>
+            <strong style={{ fontSize: 13.5 }}>Local Open Models (Apple Silicon)</strong>
             <span className="soft mono" style={{ fontSize: 11 }}>
-              backend=omlx · apple-m5-pro-64gb
+              backend={localEngine} · apple-m5-pro-64gb
             </span>
           </div>
           <p className="muted" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
-            Runs real Quail AI-SQL locally in-process against your local oMLX server with prefix KV caching ($0/hr).
+            {localEngine === "splash"
+              ? "Drives Splash serve-native directly: zero-decode AI.IF option scoring, bitmask/forced-token AI.CLASSIFY & AI.EXTRACT, and DFlash2 speculative decoding ($0/hr)."
+              : "Runs real Quail AI-SQL locally in-process against your running oMLX HTTP server with prefix KV caching ($0/hr)."}
           </p>
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 8, marginBottom: 10 }}>
+            <label style={{ fontSize: 12 }}>
+              <span className="muted" style={{ display: "block", marginBottom: 3 }}>
+                Local Engine
+              </span>
+              <select
+                value={localEngine}
+                onChange={(e) => setLocalEngine(e.target.value as "splash" | "omlx")}
+                style={{ width: "100%" }}
+              >
+                <option value="splash">Direct Splash Native</option>
+                <option value="omlx">Local oMLX HTTP</option>
+              </select>
+            </label>
             <label style={{ fontSize: 12 }}>
               <span className="muted" style={{ display: "block", marginBottom: 3 }}>
                 Local Model
@@ -247,28 +285,46 @@ export function QuailServerModal({
                 )}
               </select>
             </label>
-            <label style={{ fontSize: 12 }}>
-              <span className="muted" style={{ display: "block", marginBottom: 3 }}>
-                oMLX Server URL
-              </span>
-              <input
-                type="text"
-                value={omlxUrl}
-                onChange={(e) => setOmlxUrl(e.target.value)}
-                placeholder="http://127.0.0.1:8000"
-                style={{ width: "100%" }}
-              />
-            </label>
+            {localEngine === "splash" ? (
+              <label style={{ fontSize: 12 }}>
+                <span className="muted" style={{ display: "block", marginBottom: 3 }}>
+                  Concurrent Lanes
+                </span>
+                <select
+                  value={splashLanes}
+                  onChange={(e) => setSplashLanes(Number(e.target.value))}
+                  style={{ width: "100%" }}
+                >
+                  <option value={4}>4 lanes (default)</option>
+                  <option value={8}>8 lanes (max)</option>
+                </select>
+              </label>
+            ) : (
+              <label style={{ fontSize: 12 }}>
+                <span className="muted" style={{ display: "block", marginBottom: 3 }}>
+                  oMLX Server URL
+                </span>
+                <input
+                  type="text"
+                  value={omlxUrl}
+                  onChange={(e) => setOmlxUrl(e.target.value)}
+                  placeholder="http://127.0.0.1:8000"
+                  style={{ width: "100%" }}
+                />
+              </label>
+            )}
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <button
               className="btn btn-sm btn-primary"
               disabled={busy || isDeploying}
-              onClick={() => void handleConnectOmlx()}
+              onClick={() => void handleConnectLocal()}
             >
-              {status?.quail_backend === "omlx" ? "Reconnect Local oMLX" : "Connect Local oMLX"}
+              {status?.quail_backend === localEngine
+                ? `Reconnect Local ${localEngine === "splash" ? "Splash" : "oMLX"}`
+                : `Connect Local ${localEngine === "splash" ? "Splash" : "oMLX"}`}
             </button>
-            {status?.quail_backend === "omlx" && (
+            {(status?.quail_backend === "splash" || status?.quail_backend === "omlx") && (
               <button
                 className="btn btn-sm btn-ghost"
                 disabled={busy || isDeploying}

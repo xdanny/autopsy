@@ -299,8 +299,23 @@ def _read_next_batch(reader: Any) -> Any:
         return _BATCH_END
 
 
+_EXTRA_ADDITIVE_METRIC_KEYS = (
+    "matched_prompt_tokens",
+    "prefix_tokens",
+    "deduplicated_tokens",
+    "drafted_tokens",
+    "accepted_draft_tokens",
+    "draft_cycles",
+    "forced_tokens",
+    "scored_requests",
+    "prefill_micros",
+    "decode_micros",
+    "wall_micros",
+)
+
+
 def _extract_local_metrics(result: Any) -> dict[str, Any]:
-    """Aggregate execution metrics (fresh/cached tokens, requests, cost) from a Quail QueryResult."""
+    """Aggregate execution metrics (fresh/cached tokens, requests, Splash counters, cost) from a Quail QueryResult."""
     region_results = getattr(result, "region_results", None) or {}
     reports: list[dict[str, Any]] = []
     if region_results:
@@ -318,6 +333,7 @@ def _extract_local_metrics(result: Any) -> dict[str, Any]:
     requests = 0
     unmatched = 0
     usd = 0.0
+    extra: dict[str, int] = {}
     for rep in reports:
         fresh += int(rep.get("fresh_tokens") or 0)
         cached += int(rep.get("cached_tokens") or 0)
@@ -326,9 +342,17 @@ def _extract_local_metrics(result: Any) -> dict[str, Any]:
         if isinstance(bm, dict):
             requests += int(bm.get("requests") or 0)
             unmatched += int(bm.get("unmatched") or 0)
+            top_keys_present: set[str] = set()
+            for key in _EXTRA_ADDITIVE_METRIC_KEYS:
+                if key in bm and bm[key] is not None:
+                    extra[key] = extra.get(key, 0) + int(bm[key])
+                    top_keys_present.add(key)
             for step in bm.get("steps") or ():
                 if isinstance(step, dict):
                     unmatched += int(step.get("unmatched") or 0)
+                    for key in _EXTRA_ADDITIVE_METRIC_KEYS:
+                        if key not in top_keys_present and key in step and step[key] is not None:
+                            extra[key] = extra.get(key, 0) + int(step[key])
     out: dict[str, Any] = {
         "fresh_tokens": fresh,
         "cached_tokens": cached,
@@ -338,6 +362,7 @@ def _extract_local_metrics(result: Any) -> dict[str, Any]:
         out["requests"] = requests
     if unmatched:
         out["unmatched"] = unmatched
+    out.update(extra)
     return out
 
 
@@ -356,7 +381,7 @@ class QuailExecutor:
         self._active_flight_clients: dict[str, QuailFlightClient] = {}
         self._cancel_flags: set[str] = set()
         self._worker_lock = threading.Lock()
-        self._active_omlx_conn: tuple[str, str] | None = None
+        self._active_local_conn: tuple[Any, ...] | None = None
 
     def _local_backend_name(self) -> str:
         return (getattr(self.settings, "quail_backend", None) or "quail").strip() or "quail"
@@ -372,6 +397,48 @@ class QuailExecutor:
             os.environ.get("QUAIL_OMLX_BASE_URL", ""),
             os.environ.get("QUAIL_OMLX_API_KEY", ""),
         )
+
+    def _apply_splash_env(self) -> tuple[str, str, str, str]:
+        max_concurrent = getattr(self.settings, "splash_max_concurrent", None)
+        if max_concurrent is not None:
+            os.environ["QUAIL_SPLASH_MAX_CONCURRENT"] = str(int(max_concurrent))
+        model_dir = (getattr(self.settings, "splash_model_dir", None) or "").strip()
+        if model_dir:
+            os.environ["QUAIL_SPLASH_MODEL_DIR"] = model_dir
+        draft_model = (getattr(self.settings, "splash_draft_model", None) or "").strip()
+        if draft_model:
+            os.environ["QUAIL_SPLASH_DRAFT_MODEL"] = draft_model
+        cache_dir = (getattr(self.settings, "splash_cache_dir", None) or "").strip()
+        if cache_dir:
+            os.environ["QUAIL_SPLASH_CACHE_DIR"] = cache_dir
+        return (
+            os.environ.get("QUAIL_SPLASH_MAX_CONCURRENT", ""),
+            os.environ.get("QUAIL_SPLASH_MODEL_DIR", ""),
+            os.environ.get("QUAIL_SPLASH_DRAFT_MODEL", ""),
+            os.environ.get("QUAIL_SPLASH_CACHE_DIR", ""),
+        )
+
+    def _apply_local_backend_env(self, backend_name: str) -> tuple[Any, ...]:
+        if backend_name == "omlx":
+            return ("omlx", *self._apply_omlx_env())
+        if backend_name == "splash":
+            return ("splash", *self._apply_splash_env())
+        return (backend_name,)
+
+    def registered_local_backends(self) -> list[str]:
+        """Return installed local non-CUDA Quail backends (e.g. ['splash', 'omlx'])."""
+        try:
+            from quail.builtins import built_in_registry
+
+            reg = built_in_registry()
+        except Exception:
+            return []
+        found: list[str] = []
+        for name in ("splash", "omlx"):
+            backend = reg.backends.get(name)
+            if backend is not None and not bool(getattr(backend, "requires_cuda", True)):
+                found.append(name)
+        return found
 
     @staticmethod
     def _close_quail_backend_state() -> None:
@@ -422,21 +489,56 @@ class QuailExecutor:
     def _build_engine_config(self) -> Any:
         import quail
 
-        conn = self._apply_omlx_env()
-        if self._active_omlx_conn is not None and self._active_omlx_conn != conn:
+        backend_name = self._local_backend_name()
+        conn = self._apply_local_backend_env(backend_name)
+        if self._active_local_conn is not None and self._active_local_conn != conn:
             self._close_quail_backend_state()
-        self._active_omlx_conn = conn
+        self._active_local_conn = conn
         return quail.EngineConfig(
             model=self.settings.quail_model,
             device=self.settings.quail_device,
-            backend=self._local_backend_name(),
+            backend=backend_name,
         )
 
+    def probe_splash_warm(self) -> dict[str, Any]:
+        """Warm and verify direct Splash native execution with a real 1-row AI.IF score query."""
+        import quail
+
+        t0 = time.monotonic()
+        probe_tbl = pa.table({"doc_id": ["probe-0"], "body": ["The answer is yes."]})
+        probe_sql = (
+            "SELECT d.doc_id FROM probe_docs d "
+            "WHERE AI.IF(PROMPT('{0} Does this text say yes?', d.body));"
+        )
+        with self._worker_lock:
+            cfg = self._build_engine_config()
+            with quail.Session(config=cfg) as session:
+                session.register("probe_docs", probe_tbl, id_col="doc_id")
+                result = session.sql(probe_sql).run()
+                rows = result.collect().to_pylist()
+                metrics = _extract_local_metrics(result)
+        return {
+            "ok": True,
+            "backend": self._local_backend_name(),
+            "model": self.settings.quail_model,
+            "device": self.settings.quail_device,
+            "matched_rows": len(rows),
+            "wall_s": round(time.monotonic() - t0, 3),
+            "metrics": metrics,
+        }
+
     def reset_local_backend(self) -> None:
-        """Release any process-wide cached Quail client/model after URL or model changes."""
+        """Release any process-wide cached Quail client/model after URL, backend, or model changes."""
         with self._worker_lock:
             self._close_quail_backend_state()
-            self._active_omlx_conn = None
+            self._active_local_conn = None
+
+    def reconfigure(self, apply_fn: Any) -> None:
+        """Atomically mutate Quail settings and release cached local backends under the worker lock."""
+        with self._worker_lock:
+            self._close_quail_backend_state()
+            self._active_local_conn = None
+            apply_fn()
 
     def close_local_session(self) -> None:
         self.reset_local_backend()
@@ -466,7 +568,7 @@ class QuailExecutor:
         if not self.is_available:
             raise QuailUnavailableError(
                 "No Quail GPU backend is connected. Run autopsy on a CUDA GPU machine, "
-                "pass `--backend omlx` for local Apple Silicon open models via oMLX, "
+                "pass `--backend splash` (direct native Splash) or `--backend omlx` for local Apple Silicon open models, "
                 "pass `--quail-endpoint grpc://127.0.0.1:50051` for a remote `quail-server`, "
                 "or deploy `modal_worker/app.py` and pass `--quail-endpoint https://...modal.run`."
             )

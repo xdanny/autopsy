@@ -27,6 +27,7 @@ export const api = {
       quail_backend?: string;
       quail_endpoint: string;
       omlx_base_url?: string;
+      splash_max_concurrent?: number;
       quail_model: string;
       quail_device: string;
     }>("/api/health"),
@@ -37,6 +38,8 @@ export const api = {
       quail_backend?: string;
       endpoint: string;
       omlx_base_url?: string;
+      splash_max_concurrent?: number;
+      local_backends?: string[];
       local_models?: string[];
       model: string;
       device: string;
@@ -55,6 +58,7 @@ export const api = {
     endpoint?: string;
     backend?: string;
     omlx_base_url?: string;
+    splash_max_concurrent?: number;
     token?: string;
     model?: string;
     device?: string;
@@ -65,9 +69,10 @@ export const api = {
       quail_backend?: string;
       endpoint: string;
       omlx_base_url?: string;
+      splash_max_concurrent?: number;
       model: string;
       device: string;
-      probe?: { ok: boolean; error?: string; health?: Record<string, unknown> };
+      probe?: { ok: boolean; error?: string; health?: Record<string, unknown>; wall_s?: number };
     }>("/api/v1/quail/connect", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

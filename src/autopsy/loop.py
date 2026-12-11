@@ -47,7 +47,22 @@ def _render_trace_turns(detail: dict[str, Any], *, limit: int = 4000) -> str:
 def _merge_metrics(acc: dict[str, Any], delta: dict[str, Any], wall_s: float) -> dict[str, Any]:
     """Accumulate additive token/request/cost counters across multi-step Quail runs."""
     out = {**acc, **delta, "wall_s": round(wall_s, 3)}
-    for key in ("fresh_tokens", "cached_tokens", "requests"):
+    for key in (
+        "fresh_tokens",
+        "cached_tokens",
+        "requests",
+        "matched_prompt_tokens",
+        "prefix_tokens",
+        "deduplicated_tokens",
+        "drafted_tokens",
+        "accepted_draft_tokens",
+        "draft_cycles",
+        "forced_tokens",
+        "scored_requests",
+        "prefill_micros",
+        "decode_micros",
+        "wall_micros",
+    ):
         if key in acc or key in delta:
             out[key] = int(acc.get(key) or 0) + int(delta.get(key) or 0)
     if "usd_per_query" in acc or "usd_per_query" in delta:
