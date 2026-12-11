@@ -89,7 +89,7 @@ uv run --no-sync autopsy serve --agent-harness codex --agent-model gpt-5.4 --age
 uv run --no-sync autopsy serve --agent-harness claude
 ```
 
-All browser-connected harnesses share the FastAPI server's live Quail/Splash executor via `autopsy-mcp` (`POST /api/v1/datasets/{dataset}/agent/sql`), so running `ea_run_sql` from Pi, Codex, or Claude never spawns duplicate local GPU/Splash workers.
+All browser-connected harnesses share the FastAPI server's live Quail/Splash executor via `autopsy-mcp` (`POST /api/v1/datasets/{dataset}/agent/sql`) in single-worker `autopsy serve` (the CLI default), so running `ea_run_sql` from Pi, Codex, or Claude never spawns duplicate local GPU/Splash workers. Multi-worker ASGI deployments run per-worker executors and event buses.
 
 To register a custom harness, subclass `BaseAgentHarness` (`autopsy.agents.base`) and register it on `AgentHarnessRegistry` (or expose a Python entry point under `autopsy.agent_harnesses` and set `AUTOPSY_AGENT_ENTRY_POINTS=true`).
 

@@ -20,6 +20,7 @@ from typing import Any
 from weakref import WeakKeyDictionary, WeakValueDictionary, finalize
 
 from autopsy.agents.base import AgentHarnessError, BaseAgentHarness, HarnessChatRequest
+from autopsy.agents.context import storage_state_root
 from autopsy.agents.mcp import mcp_command
 from autopsy.agents.registry import AgentHarnessRegistry, default_registry
 from autopsy.config import Settings
@@ -58,19 +59,13 @@ class AgentManager:
         self._revision = self.registry.revision
         self._locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         self._pending: WeakValueDictionary[str, PreparedChatTurn] = WeakValueDictionary()
-        self._path = (
-            None
-            if "://" in settings.storage_uri
-            else Path(settings.storage_uri).expanduser() / "_agent_sessions.json"
-        )
-        self._memory: dict[str, dict[str, Any]] = {}
+        self._state_root = storage_state_root(settings)
+        self._path = self._state_root / "_agent_sessions.json"
         self._leases: WeakKeyDictionary[asyncio.Lock, ExitStack] = WeakKeyDictionary()
 
     def _claim_session(self, sid: str, lock: asyncio.Lock) -> None:
         """Reserve a native session across server workers until the streaming turn exits."""
-        if self._path is None:
-            return
-        directory = self._path.parent / "_agent_state" / "locks"
+        directory = self._state_root / "_agent_state" / "locks"
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         handle = (directory / hashlib.sha256(sid.encode()).hexdigest()).open("a")
         try:
@@ -146,8 +141,6 @@ class AgentManager:
         }
 
     def _bindings(self) -> dict[str, dict[str, Any]]:
-        if self._path is None:
-            return self._memory
         try:
             bindings = json.loads(self._path.read_text(encoding="utf-8"))
             if not isinstance(bindings, dict) or not all(
@@ -159,6 +152,24 @@ class AgentManager:
             return {}
         except (OSError, ValueError) as exc:
             raise AgentHarnessError("Cannot read agent session bindings.", status_code=500) from exc
+
+    @staticmethod
+    def _verify_legacy_claude_dataset(session_id: str, dataset: str) -> None:
+        """Reject legacy Claude adoption if a local transcript records a different dataset context."""
+        claude_projects = Path.home() / ".claude" / "projects"
+        if not claude_projects.is_dir():
+            return
+        needle = f"{session_id}.jsonl"
+        for transcript in claude_projects.rglob(needle):
+            try:
+                head = transcript.read_text(encoding="utf-8", errors="replace")[:32768]
+            except OSError:
+                continue
+            match = re.search(r"\[autopsy context:\s*dataset='([^']+)'", head)
+            if match and match.group(1) != dataset:
+                raise AgentHarnessError(
+                    "Session belongs to a different dataset or harness.", status_code=409
+                )
 
     @staticmethod
     def _check_owner(binding: dict[str, Any] | None, dataset: str, hid: str) -> None:
@@ -178,10 +189,6 @@ class AgentManager:
             "model": turn.request.model,
             "provider": turn.request.provider,
         }
-        if self._path is None:
-            self._check_owner(self._memory.get(sid), dataset, turn.harness_id)
-            self._memory[sid] = record
-            return
         path = self._path
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.with_suffix(".lock").open("a") as lockfile:
@@ -213,7 +220,16 @@ class AgentManager:
         provider: str | None = None,
         thinking: str | None = None,
     ) -> PreparedChatTurn:
-        hid = self.resolve_harness_id(harness)
+        binding = self._bindings().get(session_id) if session_id is not None else None
+        if harness is None and session_id is not None:
+            if binding is not None and binding.get("harness_id"):
+                hid = self.resolve_harness_id(str(binding["harness_id"]))
+            elif self.registry.has("claude") and self._instance("claude").status().available:
+                hid = "claude"
+            else:
+                hid = self.resolve_harness_id(None)
+        else:
+            hid = self.resolve_harness_id(harness)
         key = None
         lock = asyncio.Lock()
         if session_id is not None:
@@ -221,10 +237,11 @@ class AgentManager:
                 r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,255}", session_id
             ):
                 raise AgentHarnessError("Invalid session ID.", status_code=409)
-            binding = self._bindings().get(session_id)
             self._check_owner(binding, store.slug, hid)
-            if binding is None and hid != "claude":
-                raise AgentHarnessError("Unknown session for this harness.", status_code=409)
+            if binding is None:
+                if hid != "claude":
+                    raise AgentHarnessError("Unknown session for this harness.", status_code=409)
+                self._verify_legacy_claude_dataset(session_id, store.slug)
             key = f"{hid}:{session_id}"
             existing = self._locks.get(key)
             if (existing and existing.locked()) or key in self._pending:

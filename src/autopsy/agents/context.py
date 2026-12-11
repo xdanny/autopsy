@@ -229,13 +229,18 @@ def chat_prompt(store: DatasetStore, request: HarnessChatRequest) -> str:
     return prefix + request.message
 
 
-def state_directory(settings: Settings, harness: str, dataset: str) -> Path:
-    root = Path(settings.storage_uri).expanduser()
+def storage_state_root(settings: Settings) -> Path:
+    """Return the local host directory used for agent session state and cross-worker locks."""
     if "://" in settings.storage_uri:
         key = hashlib.sha256(settings.storage_uri.encode()).hexdigest()
-        root = Path.home() / ".autopsy" / "_remote" / key
+        return (Path.home() / ".autopsy" / "_remote" / key).resolve()
+    return Path(settings.storage_uri).expanduser().resolve()
+
+
+def state_directory(settings: Settings, harness: str, dataset: str) -> Path:
+    root = storage_state_root(settings)
     if not dataset or Path(dataset).name != dataset or dataset in {".", ".."}:
         raise ValueError("Invalid dataset name")
-    directory = root.resolve() / "_agent_state" / harness / dataset
+    directory = root / "_agent_state" / harness / dataset
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     return directory

@@ -284,14 +284,17 @@ async def test_pi_protocol_and_argv(cfg, fake_cli):
         "--no-builtin-tools",
     ):
         assert flag in args
-    assert args[args.index("--tools") + 1] == "mcp__autopsy__*"
+    expected_tools = ",".join(f"mcp__autopsy__{t}" for t in mcp.CHAT_ALLOWED_MCP_TOOLS)
+    assert args[args.index("--tools") + 1] == expected_tools
     assert args[-6:] == ["--provider", "p", "--model", "model", "--thinking", "high"]
     assert launched["stdin"].startswith("[autopsy context:") and launched["stdin"].endswith(
         "question"
     )
     assert "error-analysis" in launched["skills"] and "quail-sql-traces" in launched["skills"]
     assert not Path(args[args.index("--append-system-prompt") + 1]).exists()
-    assert launched["mcp_env"]["AUTOPSY_STORAGE_URI"] == cfg.storage_uri
+    assert launched["mcp_env"]["AUTOPSY_STORAGE_URI"] == str(Path(cfg.storage_uri).resolve())
+    assert launched["mcp_env"]["AUTOPSY_LOCKED_DATASET"] == "test-dataset"
+    assert launched["mcp_env"]["AUTOPSY_MCP_PROFILE"] == "chat"
     cfg.pi_agent_dir = str(Path(cfg.storage_uri) / "custom")
     updates = [e async for e in mgr.chat_stream(Store(), message="next", session_id="pi-native")]
     launched = json.loads(capture.read_text())
@@ -343,6 +346,8 @@ async def test_codex_protocol_and_toml(cfg, fake_cli, monkeypatch):
     mcp_cfg = toml["mcp_servers"]["autopsy"]
     assert mcp_cfg["command"] == '/path/with "quotes"/é'
     assert mcp_cfg["args"] == ["-m", "autopsy.mcp_server"] and mcp_cfg["required"] is True
+    assert mcp_cfg["tool_timeout_sec"] == 600
+    assert mcp_cfg["enabled_tools"] == list(mcp.CHAT_ALLOWED_MCP_TOOLS)
     assert mcp_cfg["default_tools_approval_mode"] == "approve"
     assert "AUTOPSY_URL" in mcp_cfg["env_vars"]
     updates = [
@@ -398,20 +403,26 @@ async def test_claude_protocol_and_facade(cfg, fake_cli):
     assert next(e["chart"] for e in updates if e["type"] == "chart") == CHART
     launched = json.loads(capture.read_text())
     args = launched["args"]
-    assert args[args.index("--allowedTools") + 1] == "mcp__autopsy__*"
+    expected_tools = ",".join(f"mcp__autopsy__{t}" for t in mcp.CHAT_ALLOWED_MCP_TOOLS)
+    assert args[args.index("--allowedTools") + 1] == expected_tools
     assert args[args.index("--model") + 1] == "sonnet"
     assert Path(args[args.index("--plugin-dir") + 1], ".claude-plugin/plugin.json").is_file()
-    assert launched["mcp"]["mcpServers"]["autopsy"]["env"]["AUTOPSY_STORAGE_URI"] == cfg.storage_uri
+    assert "first" not in args
+    assert launched["stdin"].startswith("[autopsy context:") and launched["stdin"].endswith("first")
+    mcp_env = launched["mcp"]["mcpServers"]["autopsy"]["env"]
+    assert mcp_env["AUTOPSY_STORAGE_URI"] == str(Path(cfg.storage_uri).resolve())
+    assert mcp_env["AUTOPSY_LOCKED_DATASET"] == "test-dataset"
+    assert mcp_env["AUTOPSY_MCP_PROFILE"] == "chat"
     assert not Path(args[args.index("--mcp-config") + 1]).exists()
     runner = ClaudeCodeAgentRunner(cfg, None)
     assert runner.status()["claude_cli_available"]
     assert [
         e async for e in runner.chat_stream(Store(), session_id="claude-native", message="next")
     ][-1]["type"] == "done"
-    args = json.loads(capture.read_text())["args"]
-    assert (
-        args[args.index("--resume") + 1] == "claude-native" and args[args.index("-p") + 1] == "next"
-    )
+    resumed = json.loads(capture.read_text())
+    args = resumed["args"]
+    assert args[args.index("--resume") + 1] == "claude-native"
+    assert "next" not in args and resumed["stdin"] == "next"
 
 
 @pytest.mark.parametrize(
@@ -544,8 +555,9 @@ async def test_model_discovery_and_cache(cfg, fake_cli):
 
 
 @pytest.mark.parametrize("uri", ["local", "s3://bucket/prefix"])
-async def test_manager_ownership_defaults_and_lock(cfg, fake_cli, uri):
+async def test_manager_ownership_defaults_and_lock(cfg, fake_cli, tmp_path, monkeypatch, uri):
     if uri != "local":
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
         cfg.storage_uri = uri
     for name in ("pi", "codex", "claude"):
         fake_cli(name)
@@ -571,8 +583,7 @@ async def test_manager_ownership_defaults_and_lock(cfg, fake_cli, uri):
         with pytest.raises(AgentHarnessError, match="already running") as err:
             await mgr.prepare_chat(Store(), session_id="sid", message="collision")
         assert err.value.status_code == 409
-    if uri == "local":
-        mgr = AgentManager(cfg)
+    mgr = AgentManager(cfg)
     follow = await mgr.prepare_chat(Store(), session_id="sid", message="follow")
     assert not follow.request.include_context and not follow.is_new_session
     assert follow.request.model == "chosen" and follow.request.provider == "custom"
@@ -739,10 +750,11 @@ async def test_remote_mcp_routes_and_failure(monkeypatch):
         calls.append(request)
         if fail:
             raise httpx.ReadTimeout("backend timeout", request=request)
-        if request.method == "GET":
-            payload = {"structural_div_turn": 4}
-        elif request.url.path.endswith("divergence"):
-            payload = {"comparisons": [{"divergence_summary": "turn four"}]}
+        if request.url.path.endswith("divergence"):
+            payload = {
+                "structural_div_turn": 4,
+                "comparisons": [{"structural_div_turn": 4, "divergence_summary": "turn four"}],
+            }
         else:
             payload = {"from_server": True}
         return httpx.Response(200, json=payload)
@@ -779,15 +791,15 @@ async def test_remote_mcp_routes_and_failure(monkeypatch):
         }
     assert json.loads(await mcp_server.ea_apply_axial_codes("ds")) == {"from_server": True}
     assert calls[-1].url.path.endswith("/axial-codes/apply")
-    comparison = json.loads(await mcp_server.ea_compare_traces("ds", "l", "r"))
+    comparison = json.loads(await mcp_server.ea_compare_traces("ds", "org/l", "org/r"))
     assert calls[-1].url.path.endswith("/compare/divergence")
-    assert dict(calls[-1].url.params) == {"left_id": "l", "right_id": "r"}
+    assert dict(calls[-1].url.params) == {"left_id": "org/l", "right_id": "org/r"}
     assert comparison == {
-        "left_trace_id": "l",
-        "right_trace_id": "r",
+        "left_trace_id": "org/l",
+        "right_trace_id": "org/r",
         "structural_div_turn": 4,
         "semantic_divergence": "turn four",
-        "ui_url": "http://server.test/ui/?dataset=ds&compare=l,r",
+        "ui_url": "http://server.test/ui/?dataset=ds&compare=org/l,org/r",
     }
     fail = True
     before = len(calls)
@@ -837,6 +849,7 @@ async def test_pi_extension_registers_actual_launch(cfg):
             "args": ["-m", "module"],
             "env": {"AUTOPSY_URL": "http://host.test"},
             "exposure": "direct",
+            "timeout": 600,
             "description": "Autopsy trace error-analysis SQL and chart tools",
         },
     }
@@ -926,3 +939,100 @@ async def test_pi_and_codex_multi_message_paragraph_breaks(cfg, fake_cli):
         if e["type"] == "delta"
     ]
     assert "".join(codex_deltas) == "First.\n\nSecond."
+
+
+async def test_codex_item_error_is_nonfatal_and_claude_fallback_messages_break(cfg, fake_cli):
+    fake_cli(
+        "codex",
+        events=[
+            {"type": "thread.started", "thread_id": "codex-warn"},
+            {"type": "item.completed", "item": {"type": "error", "message": "minor warning"}},
+            {"type": "item.completed", "item": {"type": "agent_message", "text": "All good."}},
+            {"type": "turn.completed"},
+        ],
+    )
+    codex_updates = [
+        e async for e in AgentManager(cfg).chat_stream(Store(), harness="codex", message="q")
+    ]
+    assert codex_updates[-1]["type"] == "done"
+    assert any(e["type"] == "status" and "minor warning" in e["status"] for e in codex_updates)
+    assert "".join(e["text"] for e in codex_updates if e["type"] == "delta") == "All good."
+
+    fake_cli(
+        "claude",
+        events=[
+            {"type": "system", "session_id": "cl-fb"},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "One."}]}},
+            {"type": "assistant", "message": {"content": [{"type": "text", "text": "Two."}]}},
+            {"type": "result", "subtype": "success", "session_id": "cl-fb"},
+        ],
+    )
+    claude_deltas = [
+        e["text"]
+        async for e in AgentManager(cfg).chat_stream(Store(), harness="claude", message="q")
+        if e["type"] == "delta"
+    ]
+    assert "".join(claude_deltas) == "One.\n\nTwo."
+
+
+async def test_relative_storage_resolved_and_remote_persists_across_managers(
+    tmp_path, fake_cli, monkeypatch
+):
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path / "home"))
+    monkeypatch.chdir(tmp_path)
+    rel_cfg = Settings(storage_uri="./rel_data")
+    env = mcp.mcp_environment(rel_cfg, "http://127.0.0.1:8420")
+    assert env["AUTOPSY_STORAGE_URI"] == str((tmp_path / "rel_data").resolve())
+
+    remote_uri = f"s3://bucket/prefix-{uuid.uuid4().hex}"
+    remote_cfg = Settings(storage_uri=remote_uri)
+    assert mcp.mcp_environment(remote_cfg, "http://127.0.0.1:8420")["AUTOPSY_STORAGE_URI"] == remote_uri
+
+    fake_cli("pi", events=[{"type": "session", "id": "pi-remote"}, {"type": "agent_end", "willRetry": False}])
+    first, second = AgentManager(remote_cfg), AgentManager(remote_cfg)
+    ev1 = [e async for e in first.chat_stream(Store(), harness="pi", message="turn 1")]
+    assert ev1[-1]["type"] == "done"
+    # Second manager on same host sees persisted binding for s3:// URI and resolves harness automatically
+    ev2 = [e async for e in second.chat_stream(Store(), session_id="pi-remote", message="turn 2")]
+    assert ev2[-1]["type"] == "done" and ev2[-1]["harness"] == "pi"
+
+
+async def test_resume_without_harness_and_legacy_claude_dataset_check(
+    tmp_path, cfg, fake_cli, monkeypatch
+):
+    fake_cli("pi", events=[{"type": "session", "id": "pi-s"}, {"type": "agent_end", "willRetry": False}])
+    fake_cli("claude", events=[{"type": "system", "session_id": "cl-s"}, {"type": "result"}])
+    mgr = AgentManager(cfg)
+    # Create a Claude session while Pi is the default auto harness
+    ev1 = [e async for e in mgr.chat_stream(Store(), harness="claude", message="hello")]
+    assert ev1[-1]["type"] == "done"
+    # Resuming without explicit harness routes via stored binding to Claude (not Pi)
+    ev2 = [e async for e in mgr.chat_stream(Store(), session_id="cl-s", message="next")]
+    assert ev2[-1]["type"] == "done" and ev2[-1]["harness"] == "claude"
+
+    # Legacy unbound Claude session belonging to dataset 'other-ds' is rejected on 'test-dataset'
+    fake_home = tmp_path / "home"
+    proj = fake_home / ".claude" / "projects" / "demo"
+    proj.mkdir(parents=True)
+    (proj / "legacy-other.jsonl").write_text("[autopsy context: dataset='other-ds']\nhello\n")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    with pytest.raises(AgentHarnessError) as exc:
+        await mgr.prepare_chat(Store(), session_id="legacy-other", message="hijack")
+    assert exc.value.status_code == 409
+
+
+async def test_mcp_dataset_scope_and_chat_tool_guards(monkeypatch):
+    monkeypatch.setenv("AUTOPSY_LOCKED_DATASET", "ds-allowed")
+    monkeypatch.setenv("AUTOPSY_MCP_PROFILE", "chat")
+
+    err_cross = json.loads(await mcp_server.ea_run_sql("ds-other", "SELECT 1"))
+    assert "scoped to dataset 'ds-allowed'" in err_cross["error"]
+
+    err_import = json.loads(mcp_server.ea_import_traces("/etc/passwd", "ds-allowed"))
+    assert "disabled in browser chat" in err_import["error"]
+
+    err_del = json.loads(await mcp_server.ea_delete_note("ds-allowed", "ann-1"))
+    assert "disabled in browser chat" in err_del["error"]
+
+    err_merge = json.loads(await mcp_server.ea_merge_axial_codes("ds-allowed", ["a", "b"]))
+    assert "disabled in browser chat" in err_merge["error"]

@@ -9,7 +9,12 @@ from typing import Any
 
 from autopsy.agents.base import HarnessCapabilities, HarnessChatRequest, HarnessModel
 from autopsy.agents.context import chat_prompt, state_directory
-from autopsy.agents.mcp import extract_charts_from_payload, mcp_command, mcp_environment
+from autopsy.agents.mcp import (
+    CHAT_ALLOWED_MCP_TOOLS,
+    extract_charts_from_payload,
+    mcp_command,
+    mcp_environment,
+)
 from autopsy.agents.process import CLIHarness, EventParser, Invocation, tool_events
 from autopsy.store import DatasetStore
 
@@ -55,7 +60,7 @@ class CodexEvents(EventParser):
             elif subtype == "reasoning":
                 yield {"type": "status", "status": "thinking…"}
             elif subtype == "error":
-                self.error = item.get("message") or "Codex reported an error."
+                yield {"type": "status", "status": str(item.get("message") or "Codex notice")}
 
 
 def _parse_models(output: str) -> list[HarnessModel]:
@@ -93,7 +98,12 @@ class CodexHarness(CLIHarness):
         cwd = state_directory(self.settings, "codex", store.slug) / "cwd"
         cwd.mkdir(mode=0o700, exist_ok=True)
         binary, *args = mcp_command()
-        env = mcp_environment(self.settings, request.server_origin)
+        env = mcp_environment(
+            self.settings,
+            request.server_origin,
+            dataset=store.slug,
+            chat_mode=True,
+        )
         command = [
             "codex",
             "exec",
@@ -110,6 +120,8 @@ class CodexHarness(CLIHarness):
             "args": args,
             "env_vars": list(env),
             "required": True,
+            "tool_timeout_sec": 600,
+            "enabled_tools": list(CHAT_ALLOWED_MCP_TOOLS),
             "default_tools_approval_mode": "approve",
         }.items():
             command.extend(

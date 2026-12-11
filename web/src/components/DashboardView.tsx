@@ -49,7 +49,14 @@ const MIME_DRAFT_CHART = "application/x-autopsy-draft-chart";
 const MIME_SAVED_SLUG = "application/x-autopsy-saved-slug";
 
 function modelKey(m: AgentModelOption): string {
-  return m.provider && !m.id.includes("/") ? `${m.provider}/${m.id}` : m.id;
+  return JSON.stringify([m.provider ?? "", m.id]);
+}
+
+function modelMatchesConfigured(m: AgentModelOption, configured: string): boolean {
+  if (!configured) return false;
+  if (m.id === configured || m.label === configured) return true;
+  if (m.provider && `${m.provider}/${m.id}` === configured) return true;
+  return false;
 }
 
 export function DashboardView({
@@ -76,7 +83,11 @@ export function DashboardView({
   // Pluggable local agent harness streaming chat state
   const [agentStatus, setAgentStatus] = useState<AgentStatusResponse | null>(null);
   const [selectedHarness, setSelectedHarness] = useState<string>("");
-  const [availableModels, setAvailableModels] = useState<AgentModelOption[]>([]);
+  const [modelCatalog, setModelCatalog] = useState<{
+    harness: string;
+    models: AgentModelOption[];
+    error: string | null;
+  }>({ harness: "", models: [], error: null });
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [loadingModels, setLoadingModels] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
@@ -87,6 +98,7 @@ export function DashboardView({
 
   const abortRef = useRef<AbortController | null>(null);
   const epochRef = useRef(0);
+  const datasetEpochRef = useRef(0);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const sqlStartRef = useRef<{ qid: string; startedAt: number } | null>(null);
   const [showSql, setShowSql] = useState(false);
@@ -126,8 +138,10 @@ export function DashboardView({
     return () => window.clearInterval(id);
   }, [sqlProgress?.query_id, sqlProgress?.status]);
 
-  const load = async () => {
+  const load = async (expectedEpoch?: number) => {
+    const reqEpoch = expectedEpoch ?? datasetEpochRef.current;
     const [p, c] = await Promise.all([api.listPinnedCharts(dataset), api.getCharts(dataset)]);
+    if (datasetEpochRef.current !== reqEpoch) return;
     setSavedCharts(p.pinned_charts);
     setDefaultCharts(c.charts);
   };
@@ -143,8 +157,15 @@ export function DashboardView({
   };
 
   useEffect(() => {
+    datasetEpochRef.current += 1;
+    const reqEpoch = datasetEpochRef.current;
     resetConversation();
-    void load();
+    void load(reqEpoch);
+    return () => {
+      epochRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [dataset]);
 
   useEffect(() => {
@@ -160,8 +181,12 @@ export function DashboardView({
           st.harnesses[0]?.id ||
           "";
         setSelectedHarness((prev) => prev || initialHarness);
-        if (st.agent_model && (!selectedHarness || selectedHarness === initialHarness)) {
-          setSelectedModel(st.agent_model);
+        const configuredOwnedByInitial =
+          Boolean(st.active_harness) &&
+          st.active_harness === initialHarness &&
+          (st.default_harness === "auto" || st.default_harness === st.active_harness);
+        if (st.agent_model && configuredOwnedByInitial) {
+          setSelectedModel((prev) => prev || st.agent_model || "");
         }
       })
       .catch(() => {});
@@ -178,20 +203,33 @@ export function DashboardView({
 
   useEffect(() => {
     if (!selectedHarness || !currentHarness?.available || !currentHarness.capabilities.model_selection) {
-      setAvailableModels([]);
+      setModelCatalog({ harness: selectedHarness, models: [], error: null });
       setLoadingModels(false);
       return;
     }
     let cancelled = false;
+    setModelCatalog({ harness: selectedHarness, models: [], error: null });
     setLoadingModels(true);
     void api
       .agentModels(selectedHarness)
       .then((res) => {
         if (cancelled) return;
-        setAvailableModels(res.models ?? []);
+        const models = res.models ?? [];
+        setModelCatalog({ harness: selectedHarness, models, error: res.error ?? null });
+        setSelectedModel((prev) => {
+          if (!prev) return prev;
+          const match = models.find((m) => modelKey(m) === prev || modelMatchesConfigured(m, prev));
+          return match ? modelKey(match) : prev;
+        });
       })
-      .catch(() => {
-        if (!cancelled) setAvailableModels([]);
+      .catch((err) => {
+        if (!cancelled) {
+          setModelCatalog({
+            harness: selectedHarness,
+            models: [],
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       })
       .finally(() => {
         if (!cancelled) setLoadingModels(false);
@@ -200,6 +238,9 @@ export function DashboardView({
       cancelled = true;
     };
   }, [selectedHarness, currentHarness?.available, currentHarness?.capabilities.model_selection]);
+
+  const availableModels = modelCatalog.harness === selectedHarness ? modelCatalog.models : [];
+  const modelsError = modelCatalog.harness === selectedHarness ? modelCatalog.error : null;
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -235,7 +276,9 @@ export function DashboardView({
     const activeEpoch = epochRef.current;
     const activeHarnessId = selectedHarness || currentHarness?.id || undefined;
     const activeLabel = (currentHarness?.display_name || activeHarnessId || "Agent").toUpperCase();
-    const chosenOption = availableModels.find((m) => modelKey(m) === selectedModel || m.id === selectedModel);
+    const chosenOption = availableModels.find(
+      (m) => modelKey(m) === selectedModel || modelMatchesConfigured(m, selectedModel),
+    );
 
     setInput("");
     setSending(true);
@@ -335,11 +378,16 @@ export function DashboardView({
               prev.map((m) => {
                 if (m.id !== assistantId) return m;
                 const tools = [...(m.tools ?? [])];
-                let idx = callId ? tools.findIndex((t) => t.callId === callId) : -1;
-                if (idx < 0) idx = tools.findIndex((t) => t.name === tname && !t.sql);
-                if (idx >= 0) tools[idx] = { ...tools[idx], sql };
-                else if (!tools.some((t) => (callId ? t.callId === callId : t.name === tname && t.sql === sql))) {
-                  tools.push({ name: tname, callId, sql });
+                if (callId) {
+                  const idx = tools.findIndex((t) => t.callId === callId);
+                  if (idx >= 0) tools[idx] = { ...tools[idx], sql };
+                  else tools.push({ name: tname, callId, sql });
+                } else {
+                  const idx = tools.findIndex((t) => t.name === tname && !t.sql);
+                  if (idx >= 0) tools[idx] = { ...tools[idx], sql };
+                  else if (!tools.some((t) => t.name === tname && t.sql === sql)) {
+                    tools.push({ name: tname, sql });
+                  }
                 }
                 return { ...m, tools };
               }),
@@ -526,7 +574,10 @@ export function DashboardView({
               <option value="">
                 {loadingModels ? "Loading models…" : "Default model"}
               </option>
-              {selectedModel && !availableModels.some((m) => modelKey(m) === selectedModel || m.id === selectedModel) && (
+              {selectedModel &&
+                !availableModels.some(
+                  (m) => modelKey(m) === selectedModel || modelMatchesConfigured(m, selectedModel),
+                ) && (
                 <option value={selectedModel}>{selectedModel}</option>
               )}
               {availableModels.map((m) => {
@@ -546,6 +597,19 @@ export function DashboardView({
             </button>
           )}
         </div>
+        {modelsError && currentHarness?.available && (
+          <div
+            className="mono soft"
+            style={{
+              fontSize: 10.5,
+              padding: "4px 14px",
+              borderBottom: "1px solid var(--border)",
+              background: "var(--subtle)",
+            }}
+          >
+            Model list unavailable ({modelsError}) — using Default model.
+          </div>
+        )}
 
         {activeHarnessAvailable === false ? (
           <div className="chat-feed">

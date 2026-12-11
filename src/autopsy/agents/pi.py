@@ -13,6 +13,7 @@ from typing import Any
 from autopsy.agents.base import HarnessCapabilities, HarnessChatRequest, HarnessModel
 from autopsy.agents.context import chat_prompt, state_directory
 from autopsy.agents.mcp import (
+    CHAT_ALLOWED_MCP_TOOLS,
     bundled_skills,
     extract_charts_from_payload,
     mcp_command,
@@ -194,7 +195,7 @@ class PiHarness(CLIHarness):
             "--no-themes",
             "--no-builtin-tools",
             "--tools",
-            "mcp__autopsy__*",
+            ",".join(f"mcp__autopsy__{t}" for t in CHAT_ALLOWED_MCP_TOOLS),
             "--append-system-prompt",
             skills.name,
         ]
@@ -212,7 +213,12 @@ class PiHarness(CLIHarness):
             "AUTOPSY_MCP_COMMAND": binary,
             "AUTOPSY_MCP_ARGS_JSON": json.dumps(args),
             "AUTOPSY_MCP_ENV_JSON": json.dumps(
-                mcp_environment(self.settings, request.server_origin)
+                mcp_environment(
+                    self.settings,
+                    request.server_origin,
+                    dataset=store.slug,
+                    chat_mode=True,
+                )
             ),
         }
         return Invocation(command, cwd, env, chat_prompt(store, request))

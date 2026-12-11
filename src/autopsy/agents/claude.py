@@ -12,6 +12,7 @@ from typing import Any
 from autopsy.agents.base import HarnessCapabilities, HarnessChatRequest, HarnessModel
 from autopsy.agents.context import chat_prompt
 from autopsy.agents.mcp import (
+    CHAT_ALLOWED_MCP_TOOLS,
     bundled_skills,
     extract_charts_from_payload,
     mcp_command,
@@ -65,6 +66,8 @@ class ClaudeEvents(EventParser):
                 elif part.get("type") == "text":
                     self.break_before_text = self.has_text
         elif kind == "assistant":
+            if not self.partial and self.has_text:
+                self.break_before_text = True
             for part in (event.get("message") or {}).get("content") or []:
                 if part.get("type") == "tool_use":
                     name = part.get("name", "tool").removeprefix("mcp__autopsy__")
@@ -126,7 +129,12 @@ class ClaudeHarness(CLIHarness):
         self, store: DatasetStore, request: HarnessChatRequest, files: ExitStack
     ) -> Invocation:
         binary, *args = mcp_command()
-        env = mcp_environment(self.settings, request.server_origin)
+        env = mcp_environment(
+            self.settings,
+            request.server_origin,
+            dataset=store.slug,
+            chat_mode=True,
+        )
         config = files.enter_context(
             tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", suffix=".json")
         )
@@ -137,7 +145,6 @@ class ClaudeHarness(CLIHarness):
         command = [
             "claude",
             "-p",
-            chat_prompt(store, request),
             "--output-format",
             "stream-json",
             "--verbose",
@@ -145,7 +152,7 @@ class ClaudeHarness(CLIHarness):
             "--mcp-config",
             config.name,
             "--allowedTools",
-            "mcp__autopsy__*",
+            ",".join(f"mcp__autopsy__{t}" for t in CHAT_ALLOWED_MCP_TOOLS),
         ]
         root = Path(__file__).resolve().parents[3]
         if (root / ".claude-plugin" / "plugin.json").exists():
@@ -156,4 +163,8 @@ class ClaudeHarness(CLIHarness):
             command.extend(["--resume", request.session_id])
         if request.model:
             command.extend(["--model", request.model])
-        return Invocation(command, env={"AUTOPSY_URL": env["AUTOPSY_URL"]})
+        return Invocation(
+            command,
+            env={"AUTOPSY_URL": env["AUTOPSY_URL"]},
+            prompt=chat_prompt(store, request),
+        )

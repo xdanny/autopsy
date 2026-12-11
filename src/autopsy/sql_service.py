@@ -9,6 +9,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from contextlib import aclosing
 from typing import Any
 
 from autopsy.config import Settings, load_saved_connection
@@ -139,23 +140,25 @@ async def execute_agent_sql(
     dataset: str,
     sql: str,
     dry_run: bool = False,
+    query_id: str | None = None,
     emit_progress: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
     reload_saved_connection: bool = False,
 ) -> dict[str, Any]:
     try:
         if not is_ai_sql(sql):
-            columns, rows = store.execute_datafusion_sql(sql)
+            columns, rows = await asyncio.to_thread(store.execute_datafusion_sql, sql)
             return {"engine": "datafusion", "columns": columns, "rows": _json_rows(rows[:200])}
         if reload_saved_connection:
             load_saved_connection(settings, force=not bool(settings.quail_endpoint))
-        tables = store.build_quail_tables(sql)
+        tables = await asyncio.to_thread(store.build_quail_tables, sql)
         if dry_run:
-            return {"engine": "quail", "explain": executor.explain(sql, tables).__dict__}
-        query_id = f"{dataset}:mcp_sql:{uuid.uuid4().hex}"
+            explain = await asyncio.to_thread(executor.explain, sql, tables)
+            return {"engine": "quail", "explain": explain.__dict__}
+        qid = query_id or f"{dataset}:mcp_sql:{uuid.uuid4().hex}"
         start = time.monotonic()
         fallback = max((t.num_rows for t in tables.values()), default=0)
         aggregate = re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE)
-        estimate = 0 if aggregate else _estimate_ai_sql_rows(store, sql, fallback)
+        estimate = 0 if aggregate else await asyncio.to_thread(_estimate_ai_sql_rows, store, sql, fallback)
         rows = []
 
         async def progress(status: str, **extra: Any) -> None:
@@ -164,7 +167,7 @@ async def execute_agent_sql(
             total = max(estimate, len(rows)) if estimate or status == "error" else 0
             await emit_progress(
                 {
-                    "query_id": query_id,
+                    "query_id": qid,
                     "status": status,
                     "sql": sql.strip(),
                     "rows_done": len(rows),
@@ -184,18 +187,28 @@ async def execute_agent_sql(
         beat = asyncio.create_task(heartbeat()) if emit_progress else None
         last_emit = 0.0
         try:
-            async for batch, _ in executor.execute_stream(
-                query_id=query_id,
-                sql=sql,
-                tables=tables,
-                batch_rows=64,
-                task_kind="sql",
-            ):
-                rows.extend(batch)
-                now = time.monotonic()
-                if now - last_emit >= 0.4 or len(rows) <= 64:
-                    last_emit = now
-                    await progress("streaming")
+            async with aclosing(
+                executor.execute_stream(
+                    query_id=qid,
+                    sql=sql,
+                    tables=tables,
+                    batch_rows=64,
+                    task_kind="sql",
+                )
+            ) as stream:
+                async for batch, _ in stream:
+                    rows.extend(batch)
+                    now = time.monotonic()
+                    if now - last_emit >= 0.4 or len(rows) <= 64:
+                        last_emit = now
+                        await progress("streaming")
+        except asyncio.CancelledError:
+            executor.cancel(qid)
+            try:
+                await asyncio.shield(progress("error", error="Query cancelled."))
+            except Exception:
+                pass
+            raise
         except Exception as exc:
             await progress("error", error=str(exc))
             raise
@@ -212,6 +225,8 @@ async def execute_agent_sql(
             "truncated": len(rows) > 100,
             "rows": _json_rows(rows[:100]),
         }
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         return {"error": str(exc)}
 

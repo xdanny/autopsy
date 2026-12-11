@@ -128,13 +128,34 @@ async def run_process(
             with suppress(asyncio.CancelledError):
                 await reap
             await _stop_group(proc)
-            # Discard unread buffered output so wait() can complete after an early consumer exit.
-            while await proc.stdout.read(65536):
-                pass
-            await proc.wait()
-            await stderr
-            if feed:
-                await feed
+
+            async def _drain_and_reap() -> None:
+                # Discard unread buffered output so wait() can complete after an early consumer exit.
+                while await proc.stdout.read(65536):
+                    pass
+                await proc.wait()
+                await stderr
+                if feed:
+                    await feed
+
+            try:
+                await asyncio.wait_for(_drain_and_reap(), timeout=2.0)
+            except TimeoutError:
+                # A detached grandchild may still hold inherited output pipes; close our ends so we never hang.
+                transport = getattr(proc, "_transport", None)
+                if transport is not None:
+                    for fd in (0, 1, 2):
+                        pipe = transport.get_pipe_transport(fd)
+                        if pipe is not None:
+                            with suppress(Exception):
+                                pipe.close()
+                for task in (stderr, feed):
+                    if task is not None and not task.done():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError, Exception):
+                            await task
+                with suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
 
 
 @dataclass

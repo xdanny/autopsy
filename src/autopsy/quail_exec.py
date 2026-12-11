@@ -906,6 +906,16 @@ class QuailExecutor:
 
                 def _run_request_isolated() -> tuple[list[list[dict[str, Any]]], dict[str, Any], tuple[str, str, str]]:
                     with self._worker_lock:
+                        if self.is_cancelled(query_id):
+                            return (
+                                [],
+                                {},
+                                (
+                                    self._local_backend_name(),
+                                    self.settings.quail_model,
+                                    self.settings.quail_device,
+                                ),
+                            )
                         if (
                             self._config_generation != expected_gen
                             or self.backend_mode != "quail-local"

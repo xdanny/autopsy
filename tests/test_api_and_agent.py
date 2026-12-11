@@ -338,3 +338,110 @@ def test_pluggable_agent_api_and_agent_sql_endpoints(tmp_path: Path) -> None:
         assert any(ev["event"] == "sql_progress" and ev["data"].get("status") == "done" for ev in seen_bus)
     finally:
         app.state.bus.unsubscribe("ds-a", q_events)
+
+
+def test_internal_server_origin_and_agent_sql_disconnect_cancellation(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from types import SimpleNamespace
+    from typing import Any
+
+    from autopsy.quail_exec import QuailExecutor
+    from autopsy.server import _internal_server_origin
+
+    cfg = Settings(storage_uri=str(tmp_path), host="0.0.0.0", port=9123)
+    # Ignores spoofed Host header port; prefers ASGI scope['server']
+    spoof_req = SimpleNamespace(
+        scope={"server": ("127.0.0.1", 9123)},
+        url=SimpleNamespace(hostname="127.0.0.1", port=9999, scheme="http"),
+    )
+    assert _internal_server_origin(spoof_req, cfg) == "http://127.0.0.1:9123"
+
+    # Brackets IPv6 listener addresses
+    ipv6_req = SimpleNamespace(scope={"server": ("::", 9123)})
+    assert _internal_server_origin(ipv6_req, cfg) == "http://[::1]:9123"
+
+    # Falls back to cfg.host/cfg.port when ASGI server is testserver
+    test_req = SimpleNamespace(scope={"server": ("testserver", 80)})
+    assert _internal_server_origin(test_req, cfg) == "http://127.0.0.1:9123"
+
+    # Honors explicit operator AUTOPSY_INTERNAL_URL
+    monkeypatch.setenv("AUTOPSY_INTERNAL_URL", "http://127.0.0.1:7777/")
+    assert _internal_server_origin(spoof_req, cfg) == "http://127.0.0.1:7777"
+    monkeypatch.delenv("AUTOPSY_INTERNAL_URL")
+
+    # Verify ASGI disconnect on /agent/sql cancels the running executor query promptly
+    app = create_app(cfg)
+    client = TestClient(app)
+    assert client.post("/api/v1/datasets/cancel-ds/seed-demo").status_code == 200
+
+    started = asyncio.Event()
+    cancelled_ids: list[str] = []
+
+    class _SlowExecutor(QuailExecutor):
+        @property
+        def backend_mode(self) -> str:
+            return "quail-local"
+
+        def cancel(self, query_id: str) -> bool:
+            cancelled_ids.append(query_id)
+            return super().cancel(query_id)
+
+        async def execute_stream(self, *, query_id: str, **kwargs: Any):
+            started.set()
+            try:
+                await asyncio.sleep(30)
+                yield [], {}
+            finally:
+                pass
+
+    app.state.executor = _SlowExecutor(cfg)
+
+    async def _exercise_disconnect() -> None:
+        disconnect_now = asyncio.Event()
+        sent_body = False
+        bus_q = app.state.bus.subscribe("cancel-ds")
+
+        async def receive():
+            nonlocal sent_body
+            if not sent_body:
+                sent_body = True
+                body = (
+                    b'{"sql": "SELECT trace_id FROM traces WHERE AI.IF(PROMPT(\'fail? {0}\', behavior_text))"}'
+                )
+                return {"type": "http.request", "body": body, "more_body": False}
+            await disconnect_now.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(_msg):
+            pass
+
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "POST",
+            "scheme": "http",
+            "path": "/api/v1/datasets/cancel-ds/agent/sql",
+            "raw_path": b"/api/v1/datasets/cancel-ds/agent/sql",
+            "query_string": b"",
+            "headers": [(b"content-type", b"application/json")],
+            "server": ("127.0.0.1", 9123),
+            "client": ("127.0.0.1", 50000),
+        }
+        task = asyncio.create_task(app(scope, receive, send))
+        await asyncio.wait_for(started.wait(), timeout=5.0)
+        disconnect_now.set()
+        await asyncio.wait_for(task, timeout=3.0)
+        assert len(cancelled_ids) >= 1
+        seen: list[dict[str, Any]] = []
+        while not bus_q.empty():
+            seen.append(bus_q.get_nowait())
+        app.state.bus.unsubscribe("cancel-ds", bus_q)
+        assert any(
+            ev["event"] == "sql_progress"
+            and ev["data"].get("status") == "error"
+            and "cancelled" in str(ev["data"].get("error", "")).lower()
+            for ev in seen
+        )
+
+    asyncio.run(_exercise_disconnect())

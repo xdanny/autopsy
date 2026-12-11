@@ -102,6 +102,8 @@ def serve(
 ) -> None:
     """Start the autopsy web UI and Datasette-style API server."""
     cfg = get_settings()
+    cfg.host = host
+    cfg.port = port
     _apply_quail_cli_options(
         cfg,
         storage=storage,
