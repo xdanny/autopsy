@@ -791,3 +791,40 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
 
     asyncio.run(_run_hanging_submit_cancel())
     assert hang_events == ["accepted:review-id", "cancel:review-id", "close"]
+
+    # ── 5. Failed early cancel (server had not registered query yet) retries once submit confirms ID,
+    #       and mark_submitting() atomically refuses submit after cancel_requested ──
+    retry_events: list[str] = []
+
+    class _EarlyRejectClient:
+        def __init__(self) -> None:
+            self.registered = False
+            self.closed = False
+
+        def cancel(self, remote_id: str) -> None:
+            assert not self.closed
+            if not self.registered:
+                retry_events.append(f"cancel:not_found:{remote_id}")
+                raise RuntimeError("query not registered yet")
+            retry_events.append(f"cancel:ok:{remote_id}")
+
+        def close(self) -> None:
+            self.closed = True
+            retry_events.append("close")
+
+    early_client = _EarlyRejectClient()
+    early_handle = _FlightQueryHandle(early_client)  # type: ignore[arg-type]
+    assert early_handle.mark_submitting("early-q") is True
+    # First cancel arrives before server registers submit -> fails -> must NOT block retry
+    early_handle.request_cancel()
+    assert retry_events == ["cancel:not_found:early-q"]
+    # Server now accepts submit and returns the same ID -> register_remote_id retries and succeeds!
+    early_client.registered = True
+    assert early_handle.register_remote_id("early-q") is False
+    early_handle.close()
+    assert retry_events == ["cancel:not_found:early-q", "cancel:ok:early-q", "close"]
+
+    # Atomic refusal: once cancelled, mark_submitting() returns False so worker never calls submit()
+    refused_handle = _FlightQueryHandle(_EarlyRejectClient())  # type: ignore[arg-type]
+    refused_handle.mark_cancel_requested()
+    assert refused_handle.mark_submitting("late-q") is False
