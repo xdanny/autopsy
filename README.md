@@ -1,6 +1,6 @@
 # autopsy-mlx
 
-`autopsy-mlx` finds failure patterns in LLM agent traces locally on Apple Silicon Macs using MLX open models (`Qwen/Qwen4-35B-A3B`) through [`quail-mlx`](https://github.com/xdanny/quail-mlx) (Splash 1.8.0 native or oMLX) and [LanceDB](https://lancedb.com) — at `$0` cloud GPU cost.
+`autopsy-mlx` finds failure patterns in LLM agent traces locally on Apple Silicon Macs using MLX open models (`Qwen/Qwen4-35B-A3B`) through [`quail-mlx`](https://github.com/xdanny/quail-mlx) (Splash 1.8.0 native or oMLX) and [LanceDB](https://lancedb.com) — at `$0` cloud GPU cost. You can also chat with any [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) agent (**OpenCode**, **Gemini CLI**, **Pi ACP**, **Codex ACP**, **Claude ACP**, or custom ACP agents) or native **Pi** directly in `autopsy` to query traces and build interactive [Mosaic](https://idl.uw.edu/mosaic/) charts.
 
 ![Live terminal demo running Quail + Autopsy on local Qwen4 MLX via Splash 1.8.0](assets/demo-splash-mlx.gif)
 
@@ -18,7 +18,7 @@ cd autopsy-mlx
 cd web && npm install && npm run build && cd ..
 
 # Stop/unload oMLX first if your Mac can hold only one resident Qwen4 instance
-.venv/bin/autopsy demo --dataset tau2bench --source tau2bench \
+uv run --no-sync autopsy demo --dataset tau2bench --source tau2bench \
   --backend splash --splash-max-concurrent 4 \
   --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
@@ -28,7 +28,7 @@ This loads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https:/
 To reuse an already-running **oMLX** server instead of direct Splash, run `omlx serve --base-path ~/.omlx --headless` in a separate terminal (if not already running), then start Autopsy:
 
 ```bash
-.venv/bin/autopsy serve --backend omlx --omlx-url http://127.0.0.1:8000 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+uv run --no-sync autopsy serve --backend omlx --omlx-url http://127.0.0.1:8000 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
 
 See [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md) for KV/activation/cached-state precision settings (`nvfp4` vs `bf16` + `exact`), custom checkpoints, and 24-window `tau2-bench` benchmarks.
@@ -49,7 +49,7 @@ See [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md) for KV/activation/cac
 
 ![Axial codes table and cross-filtered charts](assets/axial-codes.png)
 
-4. **Build charts with Claude Code.** Ask Claude Code to create interactive [Mosaic](https://idl.uw.edu/mosaic/) charts in the **Dashboard** tab. Drag chart cards onto the dashboard to pin and reorder charts.
+4. **Build charts with your local agent harness.** Pick an ACP agent (**OpenCode**, **Gemini CLI**, **Pi ACP**, **Codex ACP**, **Claude ACP**, or custom `AUTOPSY_ACP_HARNESSES`) or native **Pi** (and a model) in the **Dashboard** tab to inspect traces, run SQL/Quail queries, and generate interactive [Mosaic](https://idl.uw.edu/mosaic/) charts. Drag chart cards onto the dashboard to pin and reorder charts.
 
 ![Dashboard tab with agent chat and pinned Mosaic charts](assets/dashboard.png)
 
@@ -71,11 +71,11 @@ Trace browsing, notes, standard SQL queries, and charts run locally on CPU. Quai
 Open **Connect Quail GPU** in the web viewer to switch between **Direct Splash Native** (`1–8` lanes) and **Local oMLX HTTP**, or start from the CLI:
 
 ```bash
-.venv/bin/autopsy serve --backend splash --splash-max-concurrent 4 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+uv run --no-sync autopsy serve --backend splash --splash-max-concurrent 4 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 
 # Tighter cold-vs-warm logit consistency on Qwen4 (bf16 KV + exact fp32 cached GDN states):
 QUAIL_SPLASH_KV_FORMAT=bf16 QUAIL_SPLASH_CACHED_STATES=exact \
-  .venv/bin/autopsy serve --backend splash --splash-max-concurrent 4 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+  uv run --no-sync autopsy serve --backend splash --splash-max-concurrent 4 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
 
 Details on base models, KV precision (`nvfp4` is Qwen4-35B-A3B-only), and benchmarks: [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md).
@@ -106,15 +106,47 @@ Forward port `50051` to your laptop over SSH or Tailscale. Point `autopsy` at th
 uv run --no-sync autopsy serve --quail-endpoint grpc://127.0.0.1:50051 --model qwen4-35b-a3b-fp8
 ```
 
-## Use the Claude Code Plugin
+## Local Agent Harnesses (ACP-First, No Claude Lock-In)
 
-Launch Claude Code with the repository path to load the `autopsy` MCP server (Model Context Protocol server), slash commands (`/ea:import`, `/ea:code`, `/ea:axial`, `/ea:query`), and skills (`error-analysis`, `quail-sql-traces`):
+`autopsy` uses the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) (`agent-client-protocol`) through a pluggable `BaseAgentHarness` interface (`autopsy.agents`), plus a thin native `PiHarness` fallback for local `pi` until `pi-acp` is installed.
+
+Built-in presets (selected in `auto` order):
+
+- **`pi-acp`** (`pi-acp`) — Pi over ACP
+- **`pi`** (`pi`) — thin native fallback for local Pi (`@earendil-works/pi-coding-agent`)
+- **`opencode`** (`opencode acp`) — OpenCode native ACP
+- **`gemini`** (`gemini --acp`) — Gemini CLI native ACP
+- **`codex-acp`** (`codex-acp`) — Codex ACP adapter
+- **`claude-acp`** (`claude-agent-acp` / `claude-code-acp`) — Claude Code ACP adapter
+
+Register additional ACP agents without writing Python by setting `AUTOPSY_ACP_HARNESSES` to a JSON object or list:
+
+```bash
+AUTOPSY_ACP_HARNESSES='{"my-agent": ["my-agent", "--acp"]}' \
+  uv run --no-sync autopsy serve --agent-harness my-agent
+```
+
+Override defaults from the CLI or environment:
+
+```bash
+uv run --no-sync autopsy serve --agent-harness opencode --agent-model opencode/big-pickle
+uv run --no-sync autopsy serve --agent-harness pi --agent-model google-ai-ultra/gemini-4-neon
+uv run --no-sync autopsy serve --agent-harness gemini
+```
+
+All browser-connected harnesses receive `autopsy-mcp` over stdio (via ACP `mcpServers` or Pi's extension bridge) locked to the active dataset (`AUTOPSY_LOCKED_DATASET`, `AUTOPSY_MCP_PROFILE=chat`) and route GPU-backed SQL through the FastAPI server (`POST /api/v1/datasets/{dataset}/agent/sql`) in single-worker `autopsy serve` (the CLI default), so running `ea_run_sql` never spawns duplicate local GPU/Splash workers. Multi-worker ASGI deployments run per-worker executors and event buses.
+
+To register a custom Python harness, subclass `BaseAgentHarness` (`autopsy.agents.base`) and register it on `AgentHarnessRegistry` (or expose a Python entry point under `autopsy.agent_harnesses` and set `AUTOPSY_AGENT_ENTRY_POINTS=true`).
+
+### Terminal / Standalone MCP & Claude Code Plugin
+
+Connect any terminal MCP client directly via `uv run --no-sync autopsy mcp` (with `AUTOPSY_URL=http://127.0.0.1:8420` to drive the live browser UI), or launch Claude Code with the repository plugin:
 
 ```bash
 claude --plugin-dir /path/to/autopsy
 ```
 
-Claude Code shares the local LanceDB database and pushes live charts or trace views into any open web viewer tab.
+Any connected MCP agent shares the local LanceDB database and pushes live charts or trace views into open web viewer tabs.
 
 ## Export Data
 

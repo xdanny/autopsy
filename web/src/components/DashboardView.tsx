@@ -1,5 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { api } from "../api";
+import {
+  api,
+  type AgentModelOption,
+  type AgentStatusResponse,
+} from "../api";
 import type { ChartSpec, PinnedChart } from "../types";
 import { MarkdownView } from "./MarkdownView";
 import { MosaicChart } from "./MosaicChart";
@@ -27,6 +31,7 @@ export interface SqlProgressEvent {
 
 interface ToolCall {
   name: string;
+  callId?: string;
   sql?: string;
 }
 
@@ -34,6 +39,7 @@ interface ChatMsg {
   id: string;
   role: "user" | "assistant";
   text: string;
+  harnessLabel?: string;
   tools?: ToolCall[];
   status?: string;
   streaming?: boolean;
@@ -41,6 +47,17 @@ interface ChatMsg {
 
 const MIME_DRAFT_CHART = "application/x-autopsy-draft-chart";
 const MIME_SAVED_SLUG = "application/x-autopsy-saved-slug";
+
+function modelKey(m: AgentModelOption): string {
+  return JSON.stringify([m.provider ?? "", m.id]);
+}
+
+function modelMatchesConfigured(m: AgentModelOption, configured: string): boolean {
+  if (!configured) return false;
+  if (m.id === configured || m.label === configured) return true;
+  if (m.provider && `${m.provider}/${m.id}` === configured) return true;
+  return false;
+}
 
 export function DashboardView({
   dataset,
@@ -63,15 +80,26 @@ export function DashboardView({
   const [defaultCharts, setDefaultCharts] = useState<Record<string, ChartSpec>>({});
   const [dropActive, setDropActive] = useState(false);
 
-  // Local Claude Code streaming chat state
-  const [claudeAvailable, setClaudeAvailable] = useState<boolean | null>(null);
+  // Pluggable local agent harness streaming chat state
+  const [agentStatus, setAgentStatus] = useState<AgentStatusResponse | null>(null);
+  const [selectedHarness, setSelectedHarness] = useState<string>("");
+  const [modelCatalog, setModelCatalog] = useState<{
+    harness: string;
+    models: AgentModelOption[];
+    error: string | null;
+  }>({ harness: "", models: [], error: null });
+  const [selectedModel, setSelectedModel] = useState<string>("");
+  const [loadingModels, setLoadingModels] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionResumable, setSessionResumable] = useState(true);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [liveElapsed, setLiveElapsed] = useState(0);
 
   const abortRef = useRef<AbortController | null>(null);
+  const epochRef = useRef(0);
+  const datasetEpochRef = useRef(0);
   const feedEndRef = useRef<HTMLDivElement | null>(null);
   const sqlStartRef = useRef<{ qid: string; startedAt: number } | null>(null);
   const [showSql, setShowSql] = useState(false);
@@ -111,25 +139,130 @@ export function DashboardView({
     return () => window.clearInterval(id);
   }, [sqlProgress?.query_id, sqlProgress?.status]);
 
-  const load = async () => {
+  const load = async (expectedEpoch?: number) => {
+    const reqEpoch = expectedEpoch ?? datasetEpochRef.current;
     const [p, c] = await Promise.all([api.listPinnedCharts(dataset), api.getCharts(dataset)]);
+    if (datasetEpochRef.current !== reqEpoch) return;
     setSavedCharts(p.pinned_charts);
     setDefaultCharts(c.charts);
   };
 
+  const resetConversation = () => {
+    epochRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setSending(false);
+    setSessionId(null);
+    setSessionResumable(true);
+    setMessages([]);
+    onDismissSqlProgress?.();
+  };
+
   useEffect(() => {
-    void load();
+    datasetEpochRef.current += 1;
+    const reqEpoch = datasetEpochRef.current;
+    resetConversation();
+    void load(reqEpoch);
+    return () => {
+      epochRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
   }, [dataset]);
 
   useEffect(() => {
-    void api.agentStatus().then((st) => setClaudeAvailable(st.claude_cli_available)).catch(() => {});
+    let cancelled = false;
+    void api
+      .agentStatus()
+      .then((st) => {
+        if (cancelled) return;
+        setAgentStatus(st);
+        const initialHarness =
+          st.active_harness ||
+          st.harnesses.find((h) => h.available)?.id ||
+          st.harnesses[0]?.id ||
+          "";
+        setSelectedHarness((prev) => prev || initialHarness);
+        const configuredOwnedByInitial =
+          Boolean(st.active_harness) &&
+          st.active_harness === initialHarness &&
+          (st.default_harness === "auto" || st.default_harness === st.active_harness);
+        if (st.agent_model && configuredOwnedByInitial) {
+          setSelectedModel((prev) => prev || st.agent_model || "");
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, []);
+
+  const currentHarness =
+    agentStatus?.harnesses.find((h) => h.id === selectedHarness) ??
+    agentStatus?.harnesses.find((h) => h.id === agentStatus.active_harness) ??
+    agentStatus?.harnesses[0] ??
+    null;
+
+  useEffect(() => {
+    if (!selectedHarness || !currentHarness?.available || !currentHarness.capabilities.model_selection) {
+      setModelCatalog({ harness: selectedHarness, models: [], error: null });
+      setLoadingModels(false);
+      return;
+    }
+    let cancelled = false;
+    setModelCatalog({ harness: selectedHarness, models: [], error: null });
+    setLoadingModels(true);
+    void api
+      .agentModels(selectedHarness)
+      .then((res) => {
+        if (cancelled) return;
+        const models = res.models ?? [];
+        setModelCatalog({ harness: selectedHarness, models, error: res.error ?? null });
+        setSelectedModel((prev) => {
+          if (!prev) return prev;
+          const match = models.find((m) => modelKey(m) === prev || modelMatchesConfigured(m, prev));
+          return match ? modelKey(match) : prev;
+        });
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setModelCatalog({
+            harness: selectedHarness,
+            models: [],
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingModels(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedHarness, currentHarness?.available, currentHarness?.capabilities.model_selection]);
+
+  const availableModels = modelCatalog.harness === selectedHarness ? modelCatalog.models : [];
+  const modelsError = modelCatalog.harness === selectedHarness ? modelCatalog.error : null;
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [messages, draftCharts.length, sqlProgress?.rows_done, sqlProgress?.status]);
 
+  const handleHarnessChange = (nextHarness: string) => {
+    if (nextHarness === selectedHarness) return;
+    resetConversation();
+    setSelectedHarness(nextHarness);
+    setSelectedModel("");
+  };
+
+  const handleModelChange = (nextModel: string) => {
+    if (nextModel === selectedModel) return;
+    resetConversation();
+    setSelectedModel(nextModel);
+  };
+
   const stopGeneration = () => {
+    epochRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
     setSending(false);
@@ -142,6 +275,13 @@ export function DashboardView({
   const sendMessage = async (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
     if (!text || sending) return;
+    const activeEpoch = epochRef.current;
+    const activeHarnessId = selectedHarness || currentHarness?.id || undefined;
+    const activeLabel = (currentHarness?.display_name || activeHarnessId || "Agent").toUpperCase();
+    const chosenOption = availableModels.find(
+      (m) => modelKey(m) === selectedModel || modelMatchesConfigured(m, selectedModel),
+    );
+
     setInput("");
     setSending(true);
 
@@ -150,17 +290,32 @@ export function DashboardView({
     setMessages((prev) => [
       ...prev,
       userMsg,
-      { id: assistantId, role: "assistant", text: "", tools: [], streaming: true },
+      { id: assistantId, role: "assistant", text: "", harnessLabel: activeLabel, tools: [], streaming: true },
     ]);
 
     const controller = new AbortController();
     abortRef.current = controller;
 
     try {
+      const reqBody: Record<string, unknown> = {
+        message: text,
+        session_id: sessionId,
+        panel_path: currentUrl,
+      };
+      if (activeHarnessId) reqBody.harness = activeHarnessId;
+      if (selectedModel) {
+        if (chosenOption) {
+          reqBody.model = chosenOption.id;
+          if (chosenOption.provider) reqBody.provider = chosenOption.provider;
+        } else {
+          reqBody.model = selectedModel;
+        }
+      }
+
       const resp = await fetch(`/api/v1/datasets/${dataset}/agent/chat/stream`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: text, session_id: sessionId, panel_path: currentUrl }),
+        body: JSON.stringify(reqBody),
         signal: controller.signal,
       });
       if (!resp.ok || !resp.body) {
@@ -174,21 +329,24 @@ export function DashboardView({
 
       while (true) {
         const { value, done } = await reader.read();
-        if (done) break;
+        if (done || epochRef.current !== activeEpoch) break;
         buffer += decoder.decode(value, { stream: true });
         const lines = buffer.split("\n");
         buffer = lines.pop() ?? "";
 
         for (const raw of lines) {
+          if (epochRef.current !== activeEpoch) break;
           const trimmed = raw.trim();
           if (!trimmed) continue;
           let ev: {
             type?: string;
             text?: string;
             name?: string;
+            call_id?: string;
             sql?: string;
             status?: string;
             session_id?: string;
+            resumable?: boolean;
             error?: string;
             chart?: { title?: string; description?: string; sql?: string; mosaic_spec?: Record<string, unknown> };
           };
@@ -197,8 +355,14 @@ export function DashboardView({
           } catch {
             continue;
           }
-          if (ev.type === "session" && ev.session_id) {
-            setSessionId(ev.session_id);
+          if (ev.type === "session") {
+            if (ev.resumable === false) {
+              setSessionId(null);
+              setSessionResumable(false);
+            } else if (ev.session_id) {
+              setSessionId(ev.session_id);
+              setSessionResumable(true);
+            }
           } else if (ev.type === "status" && ev.status) {
             const st = ev.status;
             setMessages((prev) =>
@@ -206,21 +370,34 @@ export function DashboardView({
             );
           } else if (ev.type === "tool" && ev.name) {
             const tname = ev.name;
+            const callId = ev.call_id;
             setMessages((prev) =>
-              prev.map((m) =>
-                m.id === assistantId ? { ...m, tools: [...(m.tools ?? []), { name: tname }] } : m,
-              ),
+              prev.map((m) => {
+                if (m.id !== assistantId) return m;
+                const existing = m.tools ?? [];
+                if (callId && existing.some((t) => t.callId === callId)) return m;
+                return { ...m, tools: [...existing, { name: tname, callId }] };
+              }),
             );
           } else if (ev.type === "tool_sql" && ev.name && ev.sql) {
             const tname = ev.name;
+            const callId = ev.call_id;
             const sql = ev.sql;
             setMessages((prev) =>
               prev.map((m) => {
                 if (m.id !== assistantId) return m;
                 const tools = [...(m.tools ?? [])];
-                const idx = tools.findIndex((t) => t.name === tname && !t.sql);
-                if (idx >= 0) tools[idx] = { ...tools[idx], sql };
-                else if (!tools.some((t) => t.name === tname && t.sql === sql)) tools.push({ name: tname, sql });
+                if (callId) {
+                  const idx = tools.findIndex((t) => t.callId === callId);
+                  if (idx >= 0) tools[idx] = { ...tools[idx], sql };
+                  else tools.push({ name: tname, callId, sql });
+                } else {
+                  const idx = tools.findIndex((t) => t.name === tname && !t.sql);
+                  if (idx >= 0) tools[idx] = { ...tools[idx], sql };
+                  else if (!tools.some((t) => t.name === tname && t.sql === sql)) {
+                    tools.push({ name: tname, sql });
+                  }
+                }
                 return { ...m, tools };
               }),
             );
@@ -251,18 +428,26 @@ export function DashboardView({
               ),
             );
           } else if (ev.type === "done") {
-            if (ev.session_id) setSessionId(ev.session_id);
+            if (ev.resumable === false) {
+              setSessionId(null);
+              setSessionResumable(false);
+            } else if (ev.session_id) {
+              setSessionId(ev.session_id);
+              setSessionResumable(true);
+            }
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, status: undefined } : m)),
             );
           }
         }
       }
-      setMessages((prev) =>
-        prev.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m)),
-      );
+      if (epochRef.current === activeEpoch) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, streaming: false } : m)),
+        );
+      }
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if ((err as Error).name !== "AbortError" && epochRef.current === activeEpoch) {
         setMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -276,8 +461,8 @@ export function DashboardView({
         );
       }
     } finally {
-      abortRef.current = null;
-      setSending(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (epochRef.current === activeEpoch) setSending(false);
     }
   };
 
@@ -343,40 +528,135 @@ export function DashboardView({
     });
   };
 
+  const activeHarnessName = currentHarness?.display_name || "Agent";
+  const activeHarnessAvailable =
+    currentHarness ? currentHarness.available : agentStatus ? agentStatus.any_available : null;
+
   return (
     <div className="dashboard-split">
-      {/* Left column: Full-height streaming Claude Code chat */}
+      {/* Left column: Full-height streaming local agent chat */}
       <section className="chat-pane">
-        <div className="chat-header">
+        <div className="chat-header" style={{ flexWrap: "wrap" }}>
           <h3 className="serif" style={{ margin: 0, fontSize: 16 }}>
             Agent
           </h3>
-          <span className="soft mono" style={{ fontSize: 11 }}>
-            Claude Code
-          </span>
-          <div style={{ flex: 1 }} />
-          {sessionId && (
-            <button
-              className="btn btn-sm btn-ghost"
-              onClick={() => {
-                stopGeneration();
-                setSessionId(null);
-                setMessages([]);
+          {agentStatus && agentStatus.harnesses.length > 0 ? (
+            <select
+              aria-label="Agent harness"
+              value={selectedHarness}
+              onChange={(e) => handleHarnessChange(e.target.value)}
+              className="mono"
+              style={{
+                fontSize: 11,
+                padding: "2px 6px",
+                borderRadius: 4,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "var(--ink)",
+                maxWidth: 150,
               }}
             >
+              {agentStatus.harnesses.map((h) => (
+                <option key={h.id} value={h.id}>
+                  {h.display_name}
+                  {h.available ? "" : " (missing)"}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <span className="soft mono" style={{ fontSize: 11 }}>
+              {activeHarnessName}
+            </span>
+          )}
+          {currentHarness?.available && currentHarness.capabilities.model_selection && (
+            <select
+              aria-label="Agent model"
+              value={selectedModel}
+              onChange={(e) => handleModelChange(e.target.value)}
+              className="mono"
+              disabled={loadingModels && availableModels.length === 0}
+              title={selectedModel || `${activeHarnessName} default model`}
+              style={{
+                fontSize: 11,
+                padding: "2px 6px",
+                borderRadius: 4,
+                border: "1px solid var(--border)",
+                background: "var(--surface)",
+                color: "var(--ink)",
+                maxWidth: 195,
+              }}
+            >
+              <option value="">
+                {loadingModels ? "Loading models…" : "Default model"}
+              </option>
+              {selectedModel &&
+                !availableModels.some(
+                  (m) => modelKey(m) === selectedModel || modelMatchesConfigured(m, selectedModel),
+                ) && (
+                <option value={selectedModel}>{selectedModel}</option>
+              )}
+              {availableModels.map((m) => {
+                const key = modelKey(m);
+                return (
+                  <option key={key} value={key}>
+                    {m.label}
+                  </option>
+                );
+              })}
+            </select>
+          )}
+          <div style={{ flex: 1 }} />
+          {(sessionId || messages.length > 0) && (
+            <button className="btn btn-sm btn-ghost" onClick={resetConversation}>
               New chat
             </button>
           )}
         </div>
+        {modelsError && currentHarness?.available && (
+          <div
+            className="mono soft"
+            style={{
+              fontSize: 10.5,
+              padding: "4px 14px",
+              borderBottom: "1px solid var(--border)",
+              background: "var(--subtle)",
+            }}
+          >
+            Model list unavailable ({modelsError}) — using Default model.
+          </div>
+        )}
+        {(!sessionResumable || currentHarness?.capabilities.session_resume === false) &&
+          currentHarness?.available && (
+            <div
+              className="mono soft"
+              style={{
+                fontSize: 10.5,
+                padding: "4px 14px",
+                borderBottom: "1px solid var(--border)",
+                background: "var(--subtle)",
+              }}
+            >
+              {activeHarnessName} does not support ACP session resume — follow-up messages start a fresh session.
+            </div>
+          )}
 
-        {claudeAvailable === false ? (
+        {activeHarnessAvailable === false ? (
           <div className="chat-feed">
             <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-              No local <code>claude</code> CLI was found on this machine. Run Claude Code in a
-              terminal with the plugin directory to generate Mosaic charts into this view:
+              {currentHarness
+                ? `Local ${currentHarness.display_name} CLI (\`${currentHarness.binary_name}\`) was not found on this host.`
+                : "No local ACP agent (`opencode`, `gemini`, `pi-acp`, `codex-acp`, `claude-agent-acp`) or `pi` CLI was found on this machine."}
+              {agentStatus?.any_available
+                ? " Pick another installed harness above, or connect an external MCP agent:"
+                : " Install Pi, Codex, or Claude Code locally, or connect any MCP client to the autopsy server:"}
             </p>
+            {currentHarness?.reason && (
+              <p className="soft mono" style={{ margin: 0, fontSize: 11.5 }}>
+                {currentHarness.reason}
+              </p>
+            )}
             <pre className="code-block" style={{ fontSize: 11.5 }}>
-              {`AUTOPSY_URL="${window.location.origin}" claude --plugin-dir /path/to/autopsy`}
+              {`AUTOPSY_URL="${window.location.origin}" uv run --no-sync autopsy mcp`}
             </pre>
           </div>
         ) : (
@@ -385,8 +665,8 @@ export function DashboardView({
               {messages.length === 0 && draftCharts.length === 0 && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 10, padding: "12px 2px" }}>
                   <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-                    Ask Claude about <code>{dataset}</code> — inspect traces, run SQL, or generate
-                    Mosaic charts and drag them onto the dashboard on the right.
+                    Ask {activeHarnessName} about <code>{dataset}</code> — inspect traces, run SQL,
+                    or generate Mosaic charts and drag them onto the dashboard on the right.
                   </p>
                   <div className="chip-row">
                     {[
@@ -417,7 +697,7 @@ export function DashboardView({
                   }}
                 >
                   <div className="mono soft" style={{ fontSize: 10.5, marginBottom: 4 }}>
-                    {m.role === "user" ? "YOU" : "CLAUDE CODE"}
+                    {m.role === "user" ? "YOU" : (m.harnessLabel || activeHarnessName.toUpperCase())}
                   </div>
                   {m.role === "assistant" ? (
                     m.text ? <MarkdownView text={m.text} /> : null
@@ -650,7 +930,7 @@ export function DashboardView({
                 </div>
               )}
 
-              {/* Draggable charts generated by Claude during the chat */}
+              {/* Draggable charts generated by the agent during chat */}
               {draftCharts.map((draft) => (
                 <div
                   key={draft.id}
@@ -701,7 +981,7 @@ export function DashboardView({
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) void sendMessage();
                 }}
-                placeholder={`Ask Claude about ${dataset}…`}
+                placeholder={`Ask ${activeHarnessName} about ${dataset}…`}
                 style={{ flex: 1, minWidth: 0 }}
               />
               {sending ? (

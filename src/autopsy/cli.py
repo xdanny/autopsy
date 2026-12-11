@@ -67,6 +67,24 @@ def _apply_quail_cli_options(
         cfg.quail_device = LOCAL_OMLX_DEFAULT_DEVICE
 
 
+def _apply_agent_cli_options(
+    cfg,
+    *,
+    agent_harness: Optional[str] = None,
+    agent_model: Optional[str] = None,
+    agent_thinking: Optional[str] = None,
+) -> None:
+    if agent_harness:
+        cfg.agent_harness = agent_harness.strip()
+        cfg.model_fields_set.add("agent_harness")
+    if agent_model:
+        cfg.agent_model = agent_model.strip()
+        cfg.model_fields_set.add("agent_model")
+    if agent_thinking:
+        cfg.agent_thinking = agent_thinking.strip()
+        cfg.model_fields_set.add("agent_thinking")
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
@@ -78,9 +96,17 @@ def serve(
     splash_max_concurrent: Optional[int] = typer.Option(None, min=1, max=8, help="Concurrent lanes for direct Splash native backend (1..8)"),
     model: Optional[str] = typer.Option(None, help="Quail model name (default: qwen4-35b-oq6e-mtp for splash/omlx, qwen4-35b-a3b-fp8 for quail)"),
     device: Optional[str] = typer.Option(None, help="Quail device spec (default: apple-m5-pro-64gb for splash/omlx, h100-sxm for quail)"),
+    agent_harness: Optional[str] = typer.Option(
+        None,
+        help="Default agent chat harness ('auto', 'pi-acp', 'pi', 'opencode', 'gemini', 'codex-acp', 'claude-acp', custom AUTOPSY_ACP_HARNESSES, or plugin ID)",
+    ),
+    agent_model: Optional[str] = typer.Option(None, help="Default model passed to the selected agent harness"),
+    agent_thinking: Optional[str] = typer.Option(None, help="Default thinking/reasoning effort for the agent harness (e.g. low, medium, high)"),
 ) -> None:
     """Start the autopsy web UI and Datasette-style API server."""
     cfg = get_settings()
+    cfg.host = host
+    cfg.port = port
     _apply_quail_cli_options(
         cfg,
         storage=storage,
@@ -91,6 +117,12 @@ def serve(
         device=device,
         splash_max_concurrent=splash_max_concurrent,
     )
+    _apply_agent_cli_options(
+        cfg,
+        agent_harness=agent_harness,
+        agent_model=agent_model,
+        agent_thinking=agent_thinking,
+    )
 
     console.print(f"[bold red]autopsy[/bold red] serving on http://{host}:{port}")
     console.print(f"  LanceDB storage : {cfg.storage_uri}")
@@ -99,6 +131,8 @@ def serve(
         or (f"local Quail ({cfg.quail_backend})" if cfg.quail_backend != "quail" else "local GPU auto-detect (set --backend splash, --backend omlx, or --quail-endpoint)")
     )
     console.print(f"  Quail execution : {exec_label} ({cfg.quail_model} on {cfg.quail_device})")
+    agent_label = cfg.agent_harness + (f" ({cfg.agent_model})" if cfg.agent_model else "")
+    console.print(f"  Agent harness   : {agent_label}")
 
     fastapi_app = create_app(cfg)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
@@ -158,6 +192,12 @@ def demo(
     ),
     model: Optional[str] = typer.Option(None, help="Quail model name"),
     device: Optional[str] = typer.Option(None, help="Quail device spec"),
+    agent_harness: Optional[str] = typer.Option(
+        None,
+        help="Default agent chat harness ('auto', 'pi-acp', 'pi', 'opencode', 'gemini', 'codex-acp', 'claude-acp', custom AUTOPSY_ACP_HARNESSES, or plugin ID)",
+    ),
+    agent_model: Optional[str] = typer.Option(None, help="Default model passed to the selected agent harness"),
+    agent_thinking: Optional[str] = typer.Option(None, help="Default thinking/reasoning effort for the agent harness"),
     seed_only: bool = typer.Option(False, help="Import demo data and exit without starting server"),
 ) -> None:
     """Load real multi-domain customer-service agent trajectories (τ²-bench) and launch autopsy."""
@@ -171,6 +211,12 @@ def demo(
         model=model,
         device=device,
         splash_max_concurrent=splash_max_concurrent,
+    )
+    _apply_agent_cli_options(
+        cfg,
+        agent_harness=agent_harness,
+        agent_model=agent_model,
+        agent_thinking=agent_thinking,
     )
     reg = StoreRegistry(cfg.storage_uri)
     ds = reg.create_dataset(dataset)
@@ -271,6 +317,9 @@ def demo(
             splash_max_concurrent=cfg.splash_max_concurrent,
             model=cfg.quail_model,
             device=cfg.quail_device,
+            agent_harness=agent_harness,
+            agent_model=agent_model,
+            agent_thinking=agent_thinking,
         )
 
 
@@ -331,7 +380,7 @@ def push_cmd(
 
 @app.command()
 def mcp() -> None:
-    """Run the autopsy MCP server over stdio (used by the Claude Code plugin)."""
+    """Run the autopsy MCP server over stdio (used by Pi, Codex, Claude Code, and other MCP clients)."""
     from autopsy.mcp_server import main as mcp_main
 
     mcp_main()

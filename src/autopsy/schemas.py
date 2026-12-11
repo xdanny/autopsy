@@ -241,6 +241,7 @@ class StartRunRequest(BaseModel):
     sql_text: str | None = None
     limit: int | None = None
     dry_run: bool = False
+    await_completion: bool = False
 
 
 class CreateAxialCodeRequest(BaseModel):
@@ -269,8 +270,17 @@ class SqlRequest(BaseModel):
     dry_run: bool = False
 
 
+class AgentSqlRequest(BaseModel):
+    sql: str = Field(min_length=1)
+    dry_run: bool = False
+
+
 class AgentChatRequest(BaseModel):
     message: str = Field(min_length=1)
+    harness: str | None = None
+    model: str | None = None
+    provider: str | None = None
+    thinking: str | None = None
     session_id: str | None = None
     panel_path: str | None = None
     history: list[dict[str, Any]] = Field(default_factory=list)

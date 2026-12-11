@@ -26,10 +26,10 @@ from fastapi.staticfiles import StaticFiles
 from sse_starlette.sse import EventSourceResponse
 
 from autopsy.agent import (
-    ClaudeCodeAgentRunner,
     build_charts_payload,
     propose_axial_codes_with_agent,
 )
+from autopsy.agents import AgentHarnessError, AgentManager
 from autopsy.config import (
     LOCAL_OMLX_DEFAULT_DEVICE,
     LOCAL_OMLX_DEFAULT_MODEL,
@@ -48,6 +48,7 @@ from autopsy.mosaic import MosaicDuckDBPool
 from autopsy.quail_exec import QuailExecutor, QuailUnavailableError, is_ai_sql
 from autopsy.schemas import (
     AgentChatRequest,
+    AgentSqlRequest,
     CreateAnnotationRequest,
     CreateAxialCodeRequest,
     CreateDatasetRequest,
@@ -62,7 +63,36 @@ from autopsy.schemas import (
     UpdateAnnotationRequest,
     UpdateAxialCodeRequest,
 )
+from autopsy.sql_service import execute_agent_sql
 from autopsy.store import StoreRegistry
+
+
+def _format_host_port(host: str, port: int | None) -> str:
+    bind_host = "127.0.0.1" if host in ("0.0.0.0", "", "*") else host
+    if bind_host == "::":
+        bind_host = "::1"
+    if ":" in bind_host and not bind_host.startswith("["):
+        bind_host = f"[{bind_host}]"
+    return f"http://{bind_host}:{port}" if port else f"http://{bind_host}"
+
+
+def _internal_server_origin(request: Request, cfg: Settings) -> str:
+    """Return a trusted internal loopback origin for local MCP child callbacks.
+
+    Never trusts a client-supplied HTTP Host header port; prefers explicit
+    AUTOPSY_INTERNAL_URL, then the actual ASGI listener socket from `scope['server']`,
+    falling back to configured `(cfg.host, cfg.port)`.
+    """
+    explicit = os.environ.get("AUTOPSY_INTERNAL_URL", "").strip().rstrip("/")
+    if explicit:
+        return explicit
+    server = request.scope.get("server")
+    if isinstance(server, (tuple, list)) and len(server) >= 2:
+        srv_host = str(server[0] or "")
+        srv_port = server[1]
+        if srv_host and srv_host != "testserver" and isinstance(srv_port, int) and srv_port > 0:
+            return _format_host_port(srv_host, srv_port)
+    return _format_host_port(cfg.host, cfg.port)
 
 
 def _serialize_rows(rows: list[dict[str, Any]], fmt: str, envelope: dict[str, Any] | None = None) -> Response:
@@ -125,7 +155,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     bus = EventBus()
     executor = QuailExecutor(cfg)
     loop = ErrorAnalysisLoop(cfg, executor, bus)
-    agent = ClaudeCodeAgentRunner(cfg, loop)
+    agent = AgentManager(cfg, loop)
     mosaic_pool = MosaicDuckDBPool()
 
     @asynccontextmanager
@@ -142,6 +172,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.executor = executor
     app.state.loop = loop
     app.state.agent = agent
+    app.state.agent_manager = agent
 
     app.add_middleware(
         CORSMiddleware,
@@ -463,7 +494,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if body.run_type in ("open_code_uncoded", "open_code_refresh"):
             mode = "uncoded_first" if body.run_type == "open_code_uncoded" else "refresh_all"
             return await loop.start_open_coding_run(
-                ds, mode=mode, limit=body.limit, dry_run=body.dry_run
+                ds,
+                mode=mode,
+                limit=body.limit,
+                dry_run=body.dry_run,
+                await_completion=body.await_completion,
             )
         if body.run_type == "axial_apply":
             return await loop.apply_axial_codes_with_quail(ds)
@@ -564,7 +599,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         right_id: str | None = None,
     ) -> dict[str, Any]:
         ds = registry.get_dataset(dataset)
-        return await loop.run_semantic_divergence(ds, left_id=left_id, right_id=right_id)
+        structural_turn: int | None = None
+        if left_id and right_id:
+            left = ds.get_trace_detail(left_id)
+            right = ds.get_trace_detail(right_id)
+            if not left or not right:
+                raise HTTPException(status_code=404, detail="One or both traces not found")
+            structural_turn = compute_structural_divergence(left, right)
+        res = await loop.run_semantic_divergence(ds, left_id=left_id, right_id=right_id)
+        if structural_turn is not None:
+            res["structural_div_turn"] = structural_turn
+        return res
 
     @app.get("/d/{dataset}/dashboard")
     @app.get("/d/{dataset}/dashboard.{fmt}")
@@ -611,7 +656,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/v1/agent/status")
     async def agent_status() -> dict[str, Any]:
-        return agent.status()
+        return app.state.agent_manager.status()
+
+    @app.get("/api/v1/agent/models")
+    async def agent_models(harness: str | None = None) -> dict[str, Any]:
+        try:
+            return await app.state.agent_manager.list_models(harness)
+        except AgentHarnessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+    @app.post("/api/v1/datasets/{dataset}/agent/sql")
+    async def agent_sql_endpoint(dataset: str, request: Request, body: AgentSqlRequest) -> dict[str, Any]:
+        """Run DataFusion or Quail AI-SQL on behalf of a connected MCP agent using the server's live executor."""
+        ds = registry.get_dataset(dataset)
+        qid = f"{dataset}:mcp_sql:{uuid.uuid4().hex}"
+        active_executor = app.state.executor
+
+        async def _publish(payload: dict[str, Any]) -> None:
+            bus.publish(dataset, "sql_progress", payload)
+
+        sql_task = asyncio.create_task(
+            execute_agent_sql(
+                ds,
+                active_executor,
+                cfg,
+                dataset=dataset,
+                sql=body.sql,
+                dry_run=body.dry_run,
+                query_id=qid,
+                emit_progress=_publish,
+                reload_saved_connection=False,
+            )
+        )
+
+        async def _watch_disconnect() -> None:
+            while not sql_task.done():
+                if await request.is_disconnected():
+                    sql_task.cancel()
+                    await asyncio.to_thread(active_executor.cancel, qid)
+                    return
+                await asyncio.sleep(0.1)
+
+        watcher = asyncio.create_task(_watch_disconnect())
+        try:
+            return await sql_task
+        except asyncio.CancelledError:
+            if not sql_task.done():
+                sql_task.cancel()
+                await asyncio.gather(sql_task, return_exceptions=True)
+            await asyncio.to_thread(active_executor.cancel, qid)
+            if await request.is_disconnected():
+                return {"error": "Query cancelled."}
+            raise
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
 
     # -----------------------------------------------------------------------
     # Quail GPU Server lifecycle (connect, probe/warm, deploy & stop Modal H100)
@@ -971,20 +1070,34 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/datasets/{dataset}/agent/chat/stream")
     async def agent_chat_stream(dataset: str, request: Request, body: AgentChatRequest) -> StreamingResponse:
         ds = registry.get_dataset(dataset)
-        origin = str(request.base_url).rstrip("/")
+        origin = _internal_server_origin(request, cfg)
+        mgr = app.state.agent_manager
+        try:
+            prepared = await mgr.prepare_chat(
+                ds,
+                message=body.message,
+                harness=body.harness,
+                session_id=body.session_id,
+                panel_path=body.panel_path,
+                server_origin=origin,
+                model=body.model,
+                provider=body.provider,
+                thinking=body.thinking,
+            )
+        except AgentHarnessError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
 
         async def _ndjson():
+            stream = mgr.stream_prepared(ds, prepared)
             try:
-                async for ev in agent.chat_stream(
-                    ds,
-                    message=body.message,
-                    session_id=body.session_id,
-                    panel_path=body.panel_path,
-                    server_origin=origin,
-                ):
+                async for ev in stream:
                     yield json.dumps(ev, default=str) + "\n"
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
-                yield json.dumps({"type": "error", "error": str(exc)}) + "\n"
+                yield json.dumps({"type": "error", "error": str(exc), "harness": prepared.harness_id}) + "\n"
+            finally:
+                await stream.aclose()
 
         return StreamingResponse(
             _ndjson(),

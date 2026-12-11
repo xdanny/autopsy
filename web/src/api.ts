@@ -18,6 +18,53 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return res.json() as Promise<T>;
 }
 
+export interface AgentHarnessCapabilities {
+  streaming_deltas: boolean;
+  session_resume: boolean;
+  model_selection: boolean;
+  thinking_selection: boolean;
+  mcp_tools: boolean;
+  skills: boolean;
+}
+
+export interface AgentHarnessStatus {
+  id: string;
+  display_name: string;
+  binary_name: string;
+  path: string | null;
+  available: boolean;
+  reason?: string | null;
+  capabilities: AgentHarnessCapabilities;
+}
+
+export interface AgentStatusResponse {
+  claude_cli_available: boolean;
+  claude_path: string | null;
+  mcp_available: boolean;
+  mcp_launch_available?: boolean;
+  default_harness: string;
+  active_harness: string | null;
+  agent_model?: string | null;
+  agent_thinking?: string | null;
+  any_available: boolean;
+  harnesses: AgentHarnessStatus[];
+}
+
+export interface AgentModelOption {
+  id: string;
+  label: string;
+  provider?: string | null;
+  source?: string;
+  thinking_levels?: string[];
+}
+
+export interface AgentModelsResponse {
+  harness: string;
+  display_name?: string;
+  models: AgentModelOption[];
+  error?: string | null;
+}
+
 export const api = {
   getHealth: () =>
     req<{
@@ -290,5 +337,10 @@ export const api = {
   unpinChart: (dataset: string, slug: string) =>
     req<{ deleted: boolean }>(`/api/v1/datasets/${dataset}/charts/${slug}`, { method: "DELETE" }),
 
-  agentStatus: () => req<{ claude_cli_available: boolean; claude_path: string | null; mcp_available: boolean }>("/api/v1/agent/status"),
+  agentStatus: () => req<AgentStatusResponse>("/api/v1/agent/status"),
+
+  agentModels: (harness?: string) =>
+    req<AgentModelsResponse>(
+      harness ? `/api/v1/agent/models?harness=${encodeURIComponent(harness)}` : "/api/v1/agent/models",
+    ),
 };

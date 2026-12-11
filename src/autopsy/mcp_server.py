@@ -1,12 +1,11 @@
-"""FastMCP stdio server for the autopsy Claude Code plugin."""
+"""FastMCP stdio server for Autopsy agent tools."""
 
 from __future__ import annotations
 
-import asyncio
 import json
 import os
-import re
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
@@ -19,7 +18,8 @@ from autopsy.agent import build_charts_payload, propose_axial_codes_with_agent
 from autopsy.config import get_settings, load_saved_connection
 from autopsy.importers import import_path_into_store
 from autopsy.loop import ErrorAnalysisLoop, EventBus, compute_structural_divergence
-from autopsy.quail_exec import QuailExecutor, is_ai_sql
+from autopsy.quail_exec import QuailExecutor
+from autopsy.sql_service import execute_agent_sql
 from autopsy.store import StoreRegistry
 
 mcp = _MCPServer("autopsy")
@@ -28,13 +28,67 @@ _settings = get_settings()
 load_saved_connection(_settings)
 _registry = StoreRegistry(_settings.storage_uri)
 _bus = EventBus()
-_executor = QuailExecutor(_settings)
-_loop = ErrorAnalysisLoop(_settings, _executor, _bus)
+_executor: QuailExecutor | None = None
+_loop: ErrorAnalysisLoop | None = None
+
+
+def _local_executor() -> QuailExecutor:
+    global _executor
+    if _executor is None:
+        _executor = QuailExecutor(_settings)
+    return _executor
+
+
+def _local_loop() -> ErrorAnalysisLoop:
+    global _loop
+    if _loop is None:
+        _loop = ErrorAnalysisLoop(_settings, _local_executor(), _bus)
+    return _loop
+
+
+async def _post(base: str, dataset: str, action: str, **kwargs: Any) -> dict[str, Any]:
+    async with httpx.AsyncClient(timeout=600) as client:
+        response = await client.post(f"{base}/api/v1/datasets/{quote(dataset, safe='')}/{action}", **kwargs)
+        response.raise_for_status()
+        return response.json()
 
 
 def _remote_base() -> str | None:
     url = os.environ.get("AUTOPSY_URL", "").strip().rstrip("/")
     return url or None
+
+
+def _locked_dataset() -> str | None:
+    locked = os.environ.get("AUTOPSY_LOCKED_DATASET", "").strip()
+    return locked or None
+
+
+def _is_chat_mode() -> bool:
+    return os.environ.get("AUTOPSY_MCP_PROFILE", "").strip().lower() == "chat"
+
+
+def _guard_dataset(dataset: str) -> str | None:
+    locked = _locked_dataset()
+    if locked and dataset != locked:
+        return json.dumps(
+            {"error": f"This agent session is scoped to dataset '{locked}' (got '{dataset}')."},
+            indent=2,
+        )
+    return None
+
+
+def _guard_chat_tool(tool_name: str) -> str | None:
+    if _is_chat_mode():
+        return json.dumps(
+            {
+                "error": (
+                    f"Tool '{tool_name}' is disabled in browser chat sessions. "
+                    "Use the web UI or a standalone `autopsy mcp` session instead."
+                )
+            },
+            indent=2,
+        )
+    return None
 
 
 def _ui_link(path: str) -> str:
@@ -45,16 +99,26 @@ def _ui_link(path: str) -> str:
 @mcp.tool()
 def ea_list_datasets() -> str:
     """List all LanceDB datasets available in autopsy."""
+    locked = _locked_dataset()
     if _remote_base():
         r = httpx.get(f"{_remote_base()}/d.json", timeout=15)
         r.raise_for_status()
-        return r.text
-    return json.dumps({"datasets": _registry.list_datasets()}, indent=2)
+        if not locked:
+            return r.text
+        payload = r.json()
+        payload["datasets"] = [d for d in payload.get("datasets", []) if d.get("slug") == locked]
+        return json.dumps(payload, indent=2)
+    datasets = _registry.list_datasets()
+    if locked:
+        datasets = [d for d in datasets if d.get("slug") == locked]
+    return json.dumps({"datasets": datasets}, indent=2)
 
 
 @mcp.tool()
 def ea_import_traces(path: str, dataset: str, fmt: str = "auto", scrub_secrets: bool = True) -> str:
     """Batch-import dumped trace files (Claude Code JSONL, OTLP JSON, Langfuse, Braintrust, generic JSONL) into a LanceDB dataset."""
+    if err := _guard_chat_tool("ea_import_traces") or _guard_dataset(dataset):
+        return err
     ds = _registry.create_dataset(dataset)
     res = import_path_into_store(ds, path, fmt=fmt, scrub_secrets=scrub_secrets)
     res["ui_url"] = _ui_link(f"/ui/?dataset={dataset}")
@@ -73,6 +137,8 @@ def ea_list_traces(
     limit: int = 25,
 ) -> str:
     """List traces with optional filters for outcome, axial_code, open_code_state (coded|uncoded|no_issue), model, and full-text search q."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     res = ds.query_traces(
         outcome=outcome,
@@ -89,6 +155,8 @@ def ea_list_traces(
 @mcp.tool()
 def ea_get_trace(dataset: str, trace_id: str) -> str:
     """Fetch a trace with all sequential turns (1..N), tool calls, thinking, notes, open code, and axial codes."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     det = ds.get_trace_detail(trace_id)
     if not det:
@@ -106,6 +174,8 @@ async def ea_add_note(
     suggested_code: str = "",
 ) -> str:
     """Attach an analyst note to a trace (or specific turn) to guide Quail background open coding."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     ann = await ds.add_annotation(
         {
@@ -122,6 +192,8 @@ async def ea_add_note(
 @mcp.tool()
 async def ea_delete_note(dataset: str, annotation_id: str) -> str:
     """Delete an analyst note by ID."""
+    if err := _guard_chat_tool("ea_delete_note") or _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     deleted = await ds.delete_annotation(annotation_id)
     return json.dumps({"deleted": deleted, "annotation_id": annotation_id})
@@ -135,8 +207,16 @@ async def ea_start_open_coding(
     dry_run: bool = False,
 ) -> str:
     """Run Quail open coding over traces using current analyst notes (mode: uncoded_first | refresh_all; dry_run=True shows explain cost preview)."""
+    if err := _guard_dataset(dataset):
+        return err
+    if base := _remote_base():
+        run = await _post(base, dataset, "runs", json={
+            "run_type": "open_code_refresh" if mode == "refresh_all" else "open_code_uncoded",
+            "limit": limit, "dry_run": dry_run, "await_completion": True,
+        })
+        return json.dumps(run)
     ds = _registry.get_dataset(dataset)
-    run = await _loop.start_open_coding_run(
+    run = await _local_loop().start_open_coding_run(
         ds, mode=mode, limit=limit, dry_run=dry_run, await_completion=True
     )
     return json.dumps(run, indent=2, default=str)
@@ -145,6 +225,8 @@ async def ea_start_open_coding(
 @mcp.tool()
 def ea_list_open_codes(dataset: str) -> str:
     """List active open codes grouped by frequency."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     return json.dumps({"dataset": dataset, "open_codes": ds.list_active_open_codes()}, indent=2)
 
@@ -152,6 +234,8 @@ def ea_list_open_codes(dataset: str) -> str:
 @mcp.tool()
 async def ea_propose_axial_codes(dataset: str) -> str:
     """Synthesize active open codes and notes into candidate Axial Codes."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     items = await propose_axial_codes_with_agent(ds)
     return json.dumps({"dataset": dataset, "axial_codes": items}, indent=2)
@@ -165,6 +249,8 @@ async def ea_merge_axial_codes(
     target_definition: str | None = None,
 ) -> str:
     """Merge 2 or more Axial Codes into one and remap linked traces."""
+    if err := _guard_chat_tool("ea_merge_axial_codes") or _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     merged = await ds.merge_axial_codes(
         source_ids, target_name=target_name, target_definition=target_definition
@@ -175,22 +261,47 @@ async def ea_merge_axial_codes(
 @mcp.tool()
 async def ea_apply_axial_codes(dataset: str) -> str:
     """Run Quail to apply all active Axial Codes across every trace's open code + evidence span/message window."""
+    if err := _guard_dataset(dataset):
+        return err
+    if base := _remote_base():
+        return json.dumps(await _post(base, dataset, "axial-codes/apply"))
     ds = _registry.get_dataset(dataset)
-    res = await _loop.apply_axial_codes_with_quail(ds)
+    res = await _local_loop().apply_axial_codes_with_quail(ds)
     return json.dumps(res, indent=2, default=str)
 
 
 @mcp.tool()
 async def ea_compare_traces(dataset: str, left_trace_id: str, right_trace_id: str) -> str:
     """Compare two traces side-by-side with structural turn alignment + Quail AI.MAP semantic divergence."""
-    ds = _registry.get_dataset(dataset)
-    left = ds.get_trace_detail(left_trace_id)
-    right = ds.get_trace_detail(right_trace_id)
-    if not left or not right:
-        return json.dumps({"error": "One or both trace IDs were not found"})
-    div_turn = compute_structural_divergence(left, right)
-    res = await _loop.run_semantic_divergence(ds, left_id=left_trace_id, right_id=right_trace_id)
-    cmp = res["comparisons"][0] if res["comparisons"] else None
+    if err := _guard_dataset(dataset):
+        return err
+    if base := _remote_base():
+        try:
+            res = await _post(
+                base,
+                dataset,
+                "compare/divergence",
+                params={"left_id": left_trace_id, "right_id": right_trace_id},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 404:
+                return json.dumps({"error": "One or both trace IDs were not found"})
+            raise
+        cmp = res["comparisons"][0] if res.get("comparisons") else None
+        div_turn = (
+            cmp.get("structural_div_turn")
+            if isinstance(cmp, dict) and cmp.get("structural_div_turn") is not None
+            else res.get("structural_div_turn")
+        )
+    else:
+        ds = _registry.get_dataset(dataset)
+        left = ds.get_trace_detail(left_trace_id)
+        right = ds.get_trace_detail(right_trace_id)
+        if not left or not right:
+            return json.dumps({"error": "One or both trace IDs were not found"})
+        div_turn = compute_structural_divergence(left, right)
+        res = await _local_loop().run_semantic_divergence(ds, left_id=left_trace_id, right_id=right_trace_id)
+        cmp = res["comparisons"][0] if res["comparisons"] else None
     return json.dumps(
         {
             "left_trace_id": left_trace_id,
@@ -215,211 +326,21 @@ async def _emit_sql_progress(dataset: str, payload: dict[str, Any]) -> None:
         pass
 
 
-def _estimate_ai_sql_rows(ds: Any, sql: str, fallback: int) -> int:
-    """Estimate filtered row count for an AI-SQL query using local DataFusion (0 GPU).
-
-    When `WHERE` mixes deterministic predicates with `AI.*`, strips the `AI.*` clause(s)
-    so the denominator reflects the real pre-filtered input count (never raw `spans` count).
-    Returns `0` (rendered as `?`) if no accurate estimate can be computed.
-    """
-    import re
-
-    clean = sql.strip().rstrip(";")
-    limit_m = re.search(r"\bLIMIT\s+(\d+)\b", clean, re.IGNORECASE)
-    limit_cap = int(limit_m.group(1)) if limit_m else None
-
-    # Handle simple CTEs or direct FROM clauses without AI.* in FROM
-    from_m = re.search(
-        r"\bFROM\b(.+?)(?:\bGROUP\s+BY\b|\bORDER\s+BY\b|\bLIMIT\b|$)",
-        clean,
-        re.IGNORECASE | re.DOTALL,
-    )
-    if from_m and not re.search(r"\bWITH\b", clean[: from_m.start()], re.IGNORECASE):
-        from_clause = from_m.group(1)
-        if re.search(r"\bAI\.", from_clause, re.IGNORECASE):
-            # Keep only the deterministic prefix of WHERE before the first AI.* predicate
-            where_m = re.search(r"\bWHERE\b", from_clause, re.IGNORECASE)
-            if where_m:
-                before_where = from_clause[: where_m.start()]
-                where_body = from_clause[where_m.end() :]
-                # Split top-level AND clauses and keep those without AI.*
-                parts = re.split(r"\bAND\b", where_body, flags=re.IGNORECASE)
-                det_parts = [p.strip() for p in parts if p.strip() and not re.search(r"\bAI\.", p, re.IGNORECASE)]
-                if det_parts:
-                    from_clause = f"{before_where} WHERE " + " AND ".join(det_parts)
-                else:
-                    from_clause = before_where
-        if not re.search(r"\bAI\.", from_clause, re.IGNORECASE):
-            try:
-                _, cnt_rows = ds.execute_datafusion_sql(f"SELECT COUNT(*) AS n FROM {from_clause}")
-                if cnt_rows:
-                    n = int(next(iter(cnt_rows[0].values())))
-                    if n > 0:
-                        return min(n, limit_cap) if limit_cap is not None else n
-            except Exception:
-                pass
-    if limit_cap is not None and limit_cap > 0:
-        return min(fallback, limit_cap) if fallback > 0 else limit_cap
-    # Never display an absurd unfiltered fallback (like 35k spans) when a WHERE/CTE exists
-    if re.search(r"\b(WHERE|WITH)\b", clean, re.IGNORECASE):
-        return 0
-    return fallback
-
-
 @mcp.tool()
 async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
-    """Execute unified DataFusion SQL (0 GPU) or Quail AI-SQL (GPU, set dry_run=True for explain preview) over a dataset."""
-    import time
-
+    """Execute DataFusion SQL or Quail AI-SQL over a dataset. Use dry_run for an explain preview."""
+    if err := _guard_dataset(dataset):
+        return err
     try:
-        ds = _registry.get_dataset(dataset)
-        if is_ai_sql(sql):
-            load_saved_connection(_settings, force=not bool(_settings.quail_endpoint))
-            tbls = ds.build_quail_tables(sql)
-            if dry_run:
-                explain = _executor.explain(sql, tbls)
-                return json.dumps({"engine": "quail", "explain": explain.__dict__}, indent=2)
-
-            qid = f"{dataset}:mcp_sql:{int(time.time() * 1000)}"
-            t0 = time.monotonic()
-            fallback_rows = max((t.num_rows for t in tbls.values()), default=0)
-            aggregates = bool(re.search(r"\bGROUP\s+BY\b", sql, re.IGNORECASE))
-            # Aggregates emit only their few output rows at the end, so a row count is meaningless.
-            total_rows = 0 if aggregates else _estimate_ai_sql_rows(ds, sql, fallback_rows)
-            model_name = _settings.quail_model
-            rows: list[dict[str, Any]] = []
-
-            async def _heartbeat() -> None:
-                while True:
-                    await _emit_sql_progress(
-                        dataset,
-                        {
-                            "query_id": qid,
-                            "status": "streaming" if rows else "running",
-                            "sql": sql.strip(),
-                            "rows_done": len(rows),
-                            "total_rows": max(total_rows, len(rows)) if total_rows > 0 else 0,
-                            "elapsed_s": round(time.monotonic() - t0, 1),
-                            "model": model_name,
-                            "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
-                        },
-                    )
-                    await asyncio.sleep(5.0)
-
-            heartbeat = asyncio.create_task(_heartbeat())
-            last_emit = 0.0
-            try:
-                async for batch, _ in _executor.execute_stream(
-                    query_id=qid, sql=sql, tables=tbls, batch_rows=64, task_kind="sql"
-                ):
-                    rows.extend(batch)
-                    now_m = time.monotonic()
-                    if now_m - last_emit >= 0.4 or len(rows) <= 64:
-                        last_emit = now_m
-                        await _emit_sql_progress(
-                            dataset,
-                            {
-                                "query_id": qid,
-                                "status": "streaming",
-                                "sql": sql.strip(),
-                                "rows_done": len(rows),
-                                "total_rows": max(total_rows, len(rows)) if total_rows > 0 else 0,
-                                "elapsed_s": round(now_m - t0, 1),
-                                "model": model_name,
-                                "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
-                            },
-                        )
-            except Exception as run_exc:
-                await _emit_sql_progress(
-                    dataset,
-                    {
-                        "query_id": qid,
-                        "status": "error",
-                        "sql": sql.strip(),
-                        "rows_done": len(rows),
-                        "total_rows": max(total_rows, len(rows)),
-                        "elapsed_s": round(time.monotonic() - t0, 1),
-                        "model": model_name,
-                        "error": str(run_exc),
-                        "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
-                    },
-                )
-                raise
-            finally:
-                heartbeat.cancel()
-
-            await _emit_sql_progress(
-                dataset,
-                {
-                    "query_id": qid,
-                    "status": "done",
-                    "sql": sql.strip(),
-                    "rows_done": len(rows),
-                    "total_rows": len(rows),
-                    "elapsed_s": round(time.monotonic() - t0, 1),
-                    "model": model_name,
-                    "sample_rows": json.loads(json.dumps(rows[-6:], default=str)),
-                },
+        if base := _remote_base():
+            result = await _post(base, dataset, "agent/sql", json={"sql": sql, "dry_run": dry_run})
+        else:
+            result = await execute_agent_sql(
+                _registry.get_dataset(dataset), _local_executor(), _settings,
+                dataset=dataset, sql=sql, dry_run=dry_run, reload_saved_connection=True,
+                emit_progress=lambda payload: _emit_sql_progress(dataset, payload),
             )
-            # Compute exact summaries over ALL returned rows so Claude never loses counts past rows[:100]
-            from collections import Counter
-
-            summary: dict[str, Any] = {"total_rows": len(rows)}
-            if rows:
-                cols = list(rows[0].keys())
-                val_counts: dict[str, dict[str, int]] = {}
-                bool_cols: list[str] = []
-                group_cols = [c for c in ("model", "domain", "outcome", "status", "persona") if c in cols]
-                for c in cols:
-                    if c in ("trace_id", "window_id", "task_id", "behavior_text", "outcome_text", "content", "window_text", "summary"):
-                        continue
-                    vals = [r.get(c) for r in rows]
-                    if all(isinstance(v, bool) or v is None for v in vals) and any(isinstance(v, bool) for v in vals):
-                        bool_cols.append(c)
-                        t_cnt = sum(1 for v in vals if v is True)
-                        f_cnt = sum(1 for v in vals if v is False)
-                        val_counts[c] = {"true": t_cnt, "false": f_cnt, "true_pct": round(100.0 * t_cnt / max(1, t_cnt + f_cnt), 2)}
-                    else:
-                        cnt = Counter(str(v) for v in vals)
-                        if len(cnt) <= 20:
-                            val_counts[c] = dict(cnt.most_common(20))
-                if val_counts:
-                    summary["column_counts"] = val_counts
-                if bool_cols and group_cols:
-                    breakdowns: dict[str, list[dict[str, Any]]] = {}
-                    for bcol in bool_cols[:3]:
-                        for gcol in group_cols[:3]:
-                            grp: dict[str, list[bool]] = {}
-                            for r in rows:
-                                v = r.get(bcol)
-                                if isinstance(v, bool):
-                                    grp.setdefault(str(r.get(gcol)), []).append(v)
-                            breakdowns[f"{bcol}_by_{gcol}"] = [
-                                {
-                                    gcol: gk,
-                                    "total": len(gvals),
-                                    "true": sum(1 for x in gvals if x),
-                                    "true_pct": round(100.0 * sum(1 for x in gvals if x) / max(1, len(gvals)), 1),
-                                }
-                                for gk, gvals in sorted(grp.items())
-                            ]
-                    summary["breakdowns"] = breakdowns
-
-            return json.dumps(
-                {
-                    "engine": "quail",
-                    "total_rows": len(rows),
-                    "elapsed_s": round(time.monotonic() - t0, 1),
-                    "summary": summary,
-                    "truncated": len(rows) > 100,
-                    "rows": rows[:100],
-                },
-                indent=2,
-                default=str,
-            )
-
-        cols, rows = ds.execute_datafusion_sql(sql)
-        return json.dumps({"engine": "datafusion", "columns": cols, "rows": rows[:200]}, indent=2, default=str)
+        return json.dumps(result, indent=2, default=str)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, indent=2)
 
@@ -427,6 +348,8 @@ async def ea_run_sql(dataset: str, sql: str, dry_run: bool = False) -> str:
 @mcp.tool()
 def ea_get_charts(dataset: str) -> str:
     """Return structured chart series (axial counts, model breakdown, saturation curve) and Mosaic specs."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     return json.dumps(build_charts_payload(ds), indent=2)
 
@@ -441,6 +364,8 @@ def ea_show_in_ui(
     axial_code: str | None = None,
 ) -> str:
     """Navigate the user's open autopsy browser tab live via SSE to a specific trace, turn, comparison, or filtered slice."""
+    if err := _guard_dataset(dataset):
+        return err
     payload: dict[str, Any] = {}
     if tab:
         payload["tab"] = tab
@@ -503,6 +428,8 @@ async def ea_create_chart(
 
     When pin=False, the chart appears as a live draggable card ready to drop onto the Dashboard.
     """
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     uses_trace_analysis = (
         rows is None
@@ -622,6 +549,8 @@ async def ea_pin_chart(
     description: str = "",
 ) -> str:
     """Pin an interactive Mosaic chart permanently to the dataset's Dashboard tab in LanceDB."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     saved = await ds.save_pinned_chart(title=title, sql=sql, mosaic_spec=mosaic_spec, description=description)
     return json.dumps(saved, indent=2)
@@ -630,6 +559,8 @@ async def ea_pin_chart(
 @mcp.tool()
 def ea_list_pinned_charts(dataset: str) -> str:
     """List all charts currently pinned to the dataset's Dashboard."""
+    if err := _guard_dataset(dataset):
+        return err
     ds = _registry.get_dataset(dataset)
     return json.dumps({"dataset": dataset, "pinned_charts": ds.list_pinned_charts()}, indent=2)
 
