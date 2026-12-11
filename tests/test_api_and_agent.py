@@ -792,10 +792,12 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
     asyncio.run(_run_hanging_submit_cancel())
     assert hang_events == ["accepted:review-id", "cancel:review-id", "close"]
 
-    # ── 5. Failed early cancel (server had not registered query yet) retries during/after submit,
-    #       handle.submit() atomically refuses submit after cancel, and close() only records successful cancels ──
+    # ── 5. Failed early cancel retries while submit stays blocked (immune to spurious cancel wakes),
+    #       handle.submit() atomically refuses submit after cancel, close() notifies register waiters
+    #       and only records successful cancels ──
     retry_events: list[str] = []
     early_submit_started = threading.Event()
+    early_cancel_ok = threading.Event()
     early_release_submit = threading.Event()
 
     class _EarlyRejectClient:
@@ -808,7 +810,6 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
             self.submit_calls += 1
             early_submit_started.set()
             assert early_release_submit.wait(timeout=5.0)
-            self.registered = True
             return {"id": query_id}
 
         def cancel(self, remote_id: str) -> None:
@@ -817,6 +818,7 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
                 retry_events.append(f"cancel:not_found:{remote_id}")
                 raise RuntimeError("query not registered yet")
             retry_events.append(f"cancel:ok:{remote_id}")
+            early_cancel_ok.set()
 
         def close(self) -> None:
             self.closed = True
@@ -827,10 +829,17 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
     t_submit = threading.Thread(target=lambda: early_handle.submit("SELECT 1", query_id="early-q"))
     t_submit.start()
     assert early_submit_started.wait(timeout=5.0)
-    # First cancel arrives before server registers submit -> retries while submitting, then succeeds after submit
+    # Start early cancel while server has NOT registered yet, then spam mark_cancel_requested()
+    # to ensure wait_for() does not burn through retries in <1ms before server registers at ~30ms!
     t_early_cancel = threading.Thread(target=early_handle.request_cancel)
     t_early_cancel.start()
-    time.sleep(0.03)
+    time.sleep(0.01)
+    for _ in range(8):
+        early_handle.mark_cancel_requested()
+    time.sleep(0.02)
+    early_client.registered = True
+    # Must succeed via scheduled retry WHILE submit() reply is still blocked!
+    assert early_cancel_ok.wait(timeout=2.0), f"Retry did not succeed while submit hung: {retry_events}"
     early_release_submit.set()
     t_submit.join(timeout=5.0)
     t_early_cancel.join(timeout=5.0)
@@ -847,9 +856,30 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
     assert refused_handle.submit("SELECT 1", query_id="late-q") is None
     assert refused_client.submit_calls == 0
 
-    # Bookkeeping: failed close-time cancel must NOT mark ID as successfully cancelled
-    fail_close_client = _EarlyRejectClient()
-    fail_close_handle = _FlightQueryHandle(fail_close_client)  # type: ignore[arg-type]
-    assert fail_close_handle.register_remote_id("never-ok") is True
-    fail_close_handle.close()
-    assert "never-ok" not in fail_close_handle._cancelled_ids
+    # Bookkeeping + waiter wakeup: close() notifies register_remote_id() waiters and never records failed cancel
+    close_cancel_entered = threading.Event()
+    allow_close_cancel = threading.Event()
+
+    class _CloseWaitClient:
+        def cancel(self, remote_id: str) -> None:
+            close_cancel_entered.set()
+            assert allow_close_cancel.wait(timeout=5.0)
+            raise RuntimeError("cancel rpc failed")
+
+        def close(self) -> None:
+            pass
+
+    cw_handle = _FlightQueryHandle(_CloseWaitClient())  # type: ignore[arg-type]
+    cw_handle._submitted_id = "cw-q"
+    t_cw_close = threading.Thread(target=cw_handle.close)
+    t_cw_close.start()
+    assert close_cancel_entered.wait(timeout=5.0)
+    # Concurrent register_remote_id() sees cw-q in _cancel_in_flight and waits; close() must wake it!
+    t_cw_reg = threading.Thread(target=lambda: cw_handle.register_remote_id("cw-q"))
+    t_cw_reg.start()
+    time.sleep(0.02)
+    allow_close_cancel.set()
+    t_cw_close.join(timeout=5.0)
+    t_cw_reg.join(timeout=5.0)
+    assert not t_cw_reg.is_alive(), "register_remote_id() remained blocked after close() finished"
+    assert "cw-q" not in cw_handle._cancelled_ids

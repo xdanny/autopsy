@@ -416,20 +416,16 @@ class _FlightQueryHandle:
             for delay in (0.0, 0.05, 0.15, 0.35, 0.75):
                 if delay > 0.0:
                     with self._lock:
-                        if (
-                            not self._submitting
-                            or rid in self._cancelled_ids
-                            or self._closing
-                            or self._closed
-                        ):
-                            break
-                        self._cond.wait(timeout=delay)
-                        if (
-                            not self._submitting
-                            or rid in self._cancelled_ids
-                            or self._closing
-                            or self._closed
-                        ):
+                        stopped = self._cond.wait_for(
+                            lambda: (
+                                not self._submitting
+                                or rid in self._cancelled_ids
+                                or self._closing
+                                or self._closed
+                            ),
+                            timeout=delay,
+                        )
+                        if stopped:
                             break
                 try:
                     self.client.cancel(rid)
@@ -455,7 +451,7 @@ class _FlightQueryHandle:
         with self._lock:
             self._remote_id = remote_id
             if self._cancel_requested:
-                while remote_id in self._cancel_in_flight:
+                while remote_id in self._cancel_in_flight and not self._closed:
                     self._cond.wait()
                 if (
                     remote_id not in self._cancelled_ids
@@ -539,6 +535,7 @@ class _FlightQueryHandle:
                         self._cancel_in_flight.discard(rid_to_cancel)
                         if succeeded:
                             self._cancelled_ids.add(rid_to_cancel)
+                        self._cond.notify_all()
             try:
                 self.client.close()
             except Exception:
@@ -546,6 +543,7 @@ class _FlightQueryHandle:
         finally:
             with self._lock:
                 self._closed = True
+                self._cond.notify_all()
 
 
 class QuailExecutor:
