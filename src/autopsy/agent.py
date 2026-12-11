@@ -335,11 +335,14 @@ class ClaudeCodeAgentRunner:
         mcp_env: dict[str, str] = {
             "AUTOPSY_STORAGE_URI": self.settings.storage_uri,
             "AUTOPSY_URL": origin,
+            "AUTOPSY_QUAIL_BACKEND": self.settings.quail_backend,
             "AUTOPSY_QUAIL_MODEL": self.settings.quail_model,
             "AUTOPSY_QUAIL_DEVICE": self.settings.quail_device,
         }
         if self.settings.quail_endpoint:
             mcp_env["AUTOPSY_QUAIL_ENDPOINT"] = self.settings.quail_endpoint
+        if self.settings.omlx_base_url:
+            mcp_env["AUTOPSY_OMLX_BASE_URL"] = self.settings.omlx_base_url
         if self.settings.quail_server_token:
             mcp_env["AUTOPSY_QUAIL_SERVER_TOKEN"] = self.settings.quail_server_token
 

@@ -24,7 +24,9 @@ export const api = {
       status: string;
       storage_uri: string;
       backend: "quail-local" | "quail-flight" | "quail-modal-http" | "unconfigured";
+      quail_backend?: string;
       quail_endpoint: string;
+      omlx_base_url?: string;
       quail_model: string;
       quail_device: string;
     }>("/api/health"),
@@ -32,7 +34,10 @@ export const api = {
   getQuailStatus: () =>
     req<{
       backend: "quail-local" | "quail-flight" | "quail-modal-http" | "unconfigured";
+      quail_backend?: string;
       endpoint: string;
+      omlx_base_url?: string;
+      local_models?: string[];
       model: string;
       device: string;
       has_token: boolean;
@@ -46,10 +51,20 @@ export const api = {
       };
     }>("/api/v1/quail/status"),
 
-  connectQuail: (body: { endpoint: string; token?: string; model?: string; device?: string; warm?: boolean }) =>
+  connectQuail: (body: {
+    endpoint?: string;
+    backend?: string;
+    omlx_base_url?: string;
+    token?: string;
+    model?: string;
+    device?: string;
+    warm?: boolean;
+  }) =>
     req<{
       backend: string;
+      quail_backend?: string;
       endpoint: string;
+      omlx_base_url?: string;
       model: string;
       device: string;
       probe?: { ok: boolean; error?: string; health?: Record<string, unknown> };

@@ -62,7 +62,7 @@ if [ -n "$matched_commit" ]; then
   else
     # CPU machine: install autopsy + quail's client/planner deps without multi-GB vLLM/CUDA wheels
     uv venv --allow-existing --python 3.12 .venv
-    python3 - "$PWD" "$PWD/$QUAIL_DIR" <<'PY' | uv pip install --python .venv/bin/python -r -
+    .venv/bin/python - "$PWD" "$PWD/$QUAIL_DIR" <<'PY' | uv pip install --python .venv/bin/python -r -
 import sys, tomllib
 from pathlib import Path
 

@@ -287,12 +287,59 @@ def _strip_table_prefixes(row: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_BATCH_END = object()
+
+
+def _read_next_batch(reader: Any) -> Any:
+    """Read one Arrow batch inside a worker thread, avoiding StopIteration across asyncio Futures."""
+    try:
+        return reader.read_next_batch()
+    except StopIteration:
+        return _BATCH_END
+
+
+def _extract_local_metrics(result: Any) -> dict[str, Any]:
+    """Aggregate execution metrics (fresh/cached tokens, requests, cost) from a Quail QueryResult."""
+    region_results = getattr(result, "region_results", None) or {}
+    reports: list[dict[str, Any]] = []
+    if region_results:
+        for rr in region_results.values():
+            rep = getattr(rr, "report", None)
+            if isinstance(rep, dict) and rep:
+                reports.append(rep)
+    if not reports:
+        rep = getattr(result, "report", None)
+        if isinstance(rep, dict) and rep:
+            reports.append(rep)
+
+    fresh = 0
+    cached = 0
+    requests = 0
+    usd = 0.0
+    for rep in reports:
+        fresh += int(rep.get("fresh_tokens") or 0)
+        cached += int(rep.get("cached_tokens") or 0)
+        usd += float(rep.get("usd_per_query") or 0.0)
+        bm = rep.get("backend_metrics")
+        if isinstance(bm, dict):
+            requests += int(bm.get("requests") or 0)
+    out: dict[str, Any] = {
+        "fresh_tokens": fresh,
+        "cached_tokens": cached,
+        "usd_per_query": round(usd, 6),
+    }
+    if requests:
+        out["requests"] = requests
+    return out
+
+
 class QuailExecutor:
-    """Dispatches AI-SQL queries to Quail (local GPU Session, Arrow Flight gRPC, or Modal HTTPS).
+    """Dispatches AI-SQL queries to Quail (local Session, Arrow Flight gRPC, or Modal HTTPS).
 
     - `grpc://...` / `grpc+tls://...` -> Arrow Flight gRPC (`quail-server` on remote GPU box)
     - `https://...` / `http://...` -> Modal H100 ASGI worker (`modal_worker/app.py`)
-    - local CUDA GPU + `quail` installed -> in-process `quail.Session` (`quail-local`)
+    - local non-CUDA backend (e.g. `omlx` on Apple Silicon) or local CUDA GPU + `quail` installed
+      -> in-process `quail.Session` (`quail-local`)
     - otherwise -> `unconfigured` (raises `QuailUnavailableError` on AI-SQL execution)
     """
 
@@ -301,6 +348,54 @@ class QuailExecutor:
         self._active_flight_clients: dict[str, QuailFlightClient] = {}
         self._cancel_flags: set[str] = set()
         self._local_session: Any | None = None
+        self._local_session_key: tuple[str, str, str] | None = None
+        self._local_lock = asyncio.Lock()
+
+    def _local_backend_name(self) -> str:
+        return (getattr(self.settings, "quail_backend", None) or "quail").strip() or "quail"
+
+    def _apply_omlx_env(self) -> None:
+        base_url = (getattr(self.settings, "omlx_base_url", None) or "").strip()
+        if base_url:
+            os.environ["QUAIL_OMLX_BASE_URL"] = base_url
+        api_key = (getattr(self.settings, "omlx_api_key", None) or "").strip()
+        if api_key:
+            os.environ["QUAIL_OMLX_API_KEY"] = api_key
+
+    def _get_registered_backend(self, backend_name: str) -> Any | None:
+        try:
+            from quail.builtins import built_in_registry
+
+            reg = built_in_registry()
+            return reg.backends.get(backend_name)
+        except Exception:
+            return None
+
+    def _is_non_cuda_local_backend(self) -> bool:
+        backend_name = self._local_backend_name()
+        if backend_name == "quail":
+            return False
+        try:
+            import quail  # noqa: F401
+        except ImportError:
+            return False
+        backend = self._get_registered_backend(backend_name)
+        if backend is not None:
+            return not bool(getattr(backend, "requires_cuda", True))
+        return backend_name == "omlx"
+
+    @property
+    def is_request_backend(self) -> bool:
+        """True when executing via a Quail request backend (e.g. local oMLX)."""
+        if self.backend_mode != "quail-local":
+            return False
+        backend_name = self._local_backend_name()
+        if backend_name == "quail":
+            return False
+        backend = self._get_registered_backend(backend_name)
+        if backend is not None:
+            return getattr(backend, "request_settings", None) is not None
+        return backend_name == "omlx"
 
     @staticmethod
     def _has_local_cuda_quail() -> bool:
@@ -312,16 +407,36 @@ class QuailExecutor:
             return True
         return shutil.which("nvidia-smi") is not None
 
+    def _build_engine_config(self) -> Any:
+        import quail
+
+        self._apply_omlx_env()
+        return quail.EngineConfig(
+            model=self.settings.quail_model,
+            device=self.settings.quail_device,
+            backend=self._local_backend_name(),
+        )
+
+    def close_local_session(self) -> None:
+        if self._local_session is not None:
+            try:
+                self._local_session.close()
+            except Exception:
+                pass
+            self._local_session = None
+            self._local_session_key = None
+
     def _get_local_session(self) -> Any:
+        key = (self._local_backend_name(), self.settings.quail_model, self.settings.quail_device)
+        if self._local_session is not None and self._local_session_key != key:
+            self.close_local_session()
         if self._local_session is None:
             import quail
 
-            cfg = quail.EngineConfig(
-                model=self.settings.quail_model,
-                device=self.settings.quail_device,
-            )
+            cfg = self._build_engine_config()
             self._local_session = quail.Session(config=cfg)
             self._local_session.__enter__()
+            self._local_session_key = key
         return self._local_session
 
     @property
@@ -331,7 +446,7 @@ class QuailExecutor:
             return "quail-flight"
         if ep.startswith("http://") or ep.startswith("https://"):
             return "quail-modal-http"
-        if self._has_local_cuda_quail():
+        if self._is_non_cuda_local_backend() or self._has_local_cuda_quail():
             return "quail-local"
         return "unconfigured"
 
@@ -343,6 +458,7 @@ class QuailExecutor:
         if not self.is_available:
             raise QuailUnavailableError(
                 "No Quail GPU backend is connected. Run autopsy on a CUDA GPU machine, "
+                "pass `--backend omlx` for local Apple Silicon open models via oMLX, "
                 "pass `--quail-endpoint grpc://127.0.0.1:50051` for a remote `quail-server`, "
                 "or deploy `modal_worker/app.py` and pass `--quail-endpoint https://...modal.run`."
             )
@@ -385,8 +501,13 @@ class QuailExecutor:
             vals = target_tbl.column(text_col).to_pylist()
             total_chars = sum(len(v or "") for v in vals)
         est_tokens = max(target_rows * 120, total_chars // 4)
-        est_wall_s = round(max(0.15, est_tokens / 125_000.0), 2)
-        est_usd = round((est_wall_s / 3600.0) * 3.10, 5)
+        is_local_free = self._is_non_cuda_local_backend() or self.settings.quail_device.startswith("apple-")
+        if is_local_free:
+            est_wall_s = round(max(0.25, est_tokens / 2_500.0), 2)
+            est_usd = 0.0
+        else:
+            est_wall_s = round(max(0.15, est_tokens / 125_000.0), 2)
+            est_usd = round((est_wall_s / 3600.0) * 3.10, 5)
 
         if self.backend_mode == "quail-flight":
             client = QuailFlightClient(self.settings.quail_endpoint or "", token=self._token())
@@ -441,11 +562,11 @@ class QuailExecutor:
         try:
             import quail
 
-            cfg = quail.EngineConfig(model=self.settings.quail_model, device=self.settings.quail_device)
+            cfg = self._build_engine_config()
             with quail.Session(config=cfg) as session:
                 for name, tbl in tables.items():
                     id_col = _table_id_col(tbl)
-                    session.register(name, tbl, id_col=id_col)
+                    session.register(name, tbl, id_col=id_col or "")
                 plan_text = str(session.sql(sql).explain())
             return ExplainSummary(
                 plan_text=plan_text,
@@ -540,9 +661,8 @@ class QuailExecutor:
                     if query_id in self._cancel_flags:
                         await asyncio.to_thread(client.cancel, remote_id)
                         return
-                    try:
-                        batch = await asyncio.to_thread(reader.read_next_batch)
-                    except StopIteration:
+                    batch = await asyncio.to_thread(_read_next_batch, reader)
+                    if batch is _BATCH_END:
                         break
                     raw_rows = batch.to_pylist()
                     if not raw_rows:
@@ -623,34 +743,62 @@ class QuailExecutor:
                             yield normalized, metrics
             return
 
-        # ── Mode 3: Real in-process Quail Session on local CUDA GPU ──
+        # ── Mode 3: Real in-process Quail Session (local oMLX or CUDA GPU) ──
         if self.backend_mode == "quail-local":
             import _quail_native
             from quail.catalog import Catalog
 
-            session = self._get_local_session()
-            session.catalog = Catalog()
-            session.datafusion = _quail_native.DataFusionContext()
-            for name, tbl in tables.items():
-                id_col = _table_id_col(tbl) or ""
-                await asyncio.to_thread(session.register, name, tbl, id_col=id_col)
-            query = await asyncio.to_thread(session.sql, sql)
-            reader = await asyncio.to_thread(query.execute_stream, batch_rows=batch_rows)
-            while True:
-                if query_id in self._cancel_flags:
-                    return
+            engine_backend = self._local_backend_name()
+            async with self._local_lock:
+                session = await asyncio.to_thread(self._get_local_session)
+                session.catalog = Catalog()
+                session.datafusion = _quail_native.DataFusionContext()
+                for name, tbl in tables.items():
+                    id_col = _table_id_col(tbl) or ""
+                    await asyncio.to_thread(session.register, name, tbl, id_col=id_col)
+                query = await asyncio.to_thread(session.sql, sql)
+                if self.is_request_backend:
+                    result = await asyncio.to_thread(query.run)
+                    report_metrics = _extract_local_metrics(result)
+                    reader = await asyncio.to_thread(result.execute_stream, batch_rows=batch_rows)
+                else:
+                    report_metrics = {}
+                    reader = await asyncio.to_thread(query.execute_stream, batch_rows=batch_rows)
+
+                emitted_any = False
                 try:
-                    batch = await asyncio.to_thread(reader.read_next_batch)
-                except StopIteration:
-                    break
-                raw_rows = batch.to_pylist()
-                if not raw_rows:
-                    continue
-                normalized = self._normalize_batch(raw_rows, task_kind, ctx)
-                yield normalized, {
-                    "wall_s": round(time.monotonic() - t0, 3),
-                    "backend": "quail-local",
-                    "model": self.settings.quail_model,
-                    "device": self.settings.quail_device,
-                }
+                    while True:
+                        if query_id in self._cancel_flags:
+                            return
+                        batch = await asyncio.to_thread(_read_next_batch, reader)
+                        if batch is _BATCH_END:
+                            break
+                        raw_rows = batch.to_pylist()
+                        if not raw_rows:
+                            continue
+                        emitted_any = True
+                        normalized = self._normalize_batch(raw_rows, task_kind, ctx)
+                        yield normalized, {
+                            "wall_s": round(time.monotonic() - t0, 3),
+                            "backend": "quail-local",
+                            "engine_backend": engine_backend,
+                            "model": self.settings.quail_model,
+                            "device": self.settings.quail_device,
+                            **report_metrics,
+                        }
+                finally:
+                    try:
+                        reader.close()
+                    except Exception:
+                        pass
+
+                if not emitted_any and report_metrics:
+                    yield [], {
+                        "wall_s": round(time.monotonic() - t0, 3),
+                        "backend": "quail-local",
+                        "engine_backend": engine_backend,
+                        "model": self.settings.quail_model,
+                        "device": self.settings.quail_device,
+                        **report_metrics,
+                    }
             return

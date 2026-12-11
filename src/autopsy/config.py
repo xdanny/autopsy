@@ -8,18 +8,27 @@ from pathlib import Path
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+LOCAL_OMLX_DEFAULT_MODEL = "qwen4-35b-oq6e-mtp"
+LOCAL_OMLX_DEFAULT_DEVICE = "apple-m5-pro-64gb"
+LOCAL_OMLX_DEFAULT_URL = "http://127.0.0.1:8000"
+LOCAL_OMLX_MODELS = ("qwen4-35b-oq6e-mtp", "inkling-2-mini-native")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AUTOPSY_", env_file=".env", extra="ignore")
 
     # LanceDB storage root: local directory or s3://bucket/prefix
     storage_uri: str = str(Path.home() / ".autopsy")
 
-    # Quail Server connection (Modal managed slot or remote self-hosted GPU box)
+    # Quail Server connection (Modal managed slot, remote GPU box, or local backend like omlx)
     quail_endpoint: str | None = None
     quail_server_token: str | None = None
+    quail_backend: str = "quail"
     quail_model: str = "qwen4-35b-a3b-fp8"
     quail_device: str = "h100-sxm"
     quail_max_tokens: int = 48
+    omlx_base_url: str | None = None
+    omlx_api_key: str | None = None
 
     # Open-coding loop tuning
     rerun_debounce_s: float = 2.5
@@ -46,7 +55,7 @@ def connection_file(storage_uri: str) -> Path | None:
 
 
 def load_saved_connection(cfg: Settings, *, force: bool = False) -> None:
-    if cfg.quail_endpoint and not force:
+    if not force and (cfg.quail_endpoint or (cfg.quail_backend and cfg.quail_backend != "quail")):
         return
     path = connection_file(cfg.storage_uri)
     if path is None or not path.exists():
@@ -55,8 +64,12 @@ def load_saved_connection(cfg: Settings, *, force: bool = False) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return
+    if data.get("backend"):
+        cfg.quail_backend = str(data["backend"]).strip()
     if data.get("endpoint"):
         cfg.quail_endpoint = str(data["endpoint"]).strip()
+    if data.get("omlx_base_url") and (force or not cfg.omlx_base_url):
+        cfg.omlx_base_url = str(data["omlx_base_url"]).strip()
     if data.get("token") and (force or not cfg.quail_server_token):
         cfg.quail_server_token = str(data["token"]).strip()
     if data.get("model"):
@@ -72,7 +85,9 @@ def save_connection(cfg: Settings) -> None:
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
+            "backend": cfg.quail_backend or "quail",
             "endpoint": cfg.quail_endpoint or "",
+            "omlx_base_url": cfg.omlx_base_url or "",
             "token": cfg.quail_server_token or "",
             "model": cfg.quail_model,
             "device": cfg.quail_device,

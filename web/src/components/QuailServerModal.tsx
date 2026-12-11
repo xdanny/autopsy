@@ -3,7 +3,10 @@ import { api } from "../api";
 
 interface QuailStatus {
   backend: "quail-local" | "quail-flight" | "quail-modal-http" | "unconfigured";
+  quail_backend?: string;
   endpoint: string;
+  omlx_base_url?: string;
+  local_models?: string[];
   model: string;
   device: string;
   has_token: boolean;
@@ -28,6 +31,8 @@ export function QuailServerModal({
 }) {
   const [status, setStatus] = useState<QuailStatus | null>(null);
   const [endpoint, setEndpoint] = useState("");
+  const [omlxUrl, setOmlxUrl] = useState("http://127.0.0.1:8000");
+  const [localModel, setLocalModel] = useState("qwen4-35b-oq6e-mtp");
   const [token, setToken] = useState("");
   const [model, setModel] = useState("qwen4-35b-a3b-fp8");
   const [busy, setBusy] = useState(false);
@@ -37,6 +42,8 @@ export function QuailServerModal({
     const st = await api.getQuailStatus();
     setStatus(st);
     setModel((prev) => prev || st.model);
+    if (st.omlx_base_url) setOmlxUrl(st.omlx_base_url);
+    if (st.quail_backend === "omlx" && st.model) setLocalModel(st.model);
     if (st.endpoint) setEndpoint((prev) => prev || st.endpoint);
     return st;
   };
@@ -87,6 +94,31 @@ export function QuailServerModal({
       const res = await api.stopModalGpu();
       setMsg(res.output || "Stopped Modal app `autopsy-gpu`.");
       setEndpoint("");
+      await refresh();
+      onUpdated();
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConnectOmlx = async () => {
+    setBusy(true);
+    setMsg(`Connecting local Quail (omlx) with ${localModel}…`);
+    try {
+      const res = await api.connectQuail({
+        backend: "omlx",
+        omlx_base_url: omlxUrl.trim() || "http://127.0.0.1:8000",
+        model: localModel,
+        device: "apple-m5-pro-64gb",
+        warm: true,
+      });
+      if (res.probe && !res.probe.ok) {
+        setMsg(`Saved local oMLX (${res.model}), but health probe returned: ${res.probe.error}`);
+      } else {
+        setMsg(`Connected local Quail (omlx) · ${res.model} @ ${res.omlx_base_url}`);
+      }
       await refresh();
       onUpdated();
     } catch (err) {
@@ -183,6 +215,69 @@ export function QuailServerModal({
           <button className="btn btn-sm btn-ghost" onClick={onClose}>
             Close
           </button>
+        </div>
+
+        {/* Option 0: Local Open Models via oMLX */}
+        <div className="filter-box" style={{ marginBottom: 14, background: "var(--subtle)" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", marginBottom: 8 }}>
+            <strong style={{ fontSize: 13.5 }}>Local Open Models (oMLX · Apple Silicon)</strong>
+            <span className="soft mono" style={{ fontSize: 11 }}>
+              backend=omlx · apple-m5-pro-64gb
+            </span>
+          </div>
+          <p className="muted" style={{ margin: "0 0 10px", fontSize: 12.5 }}>
+            Runs real Quail AI-SQL locally in-process against your local oMLX server with prefix KV caching ($0/hr).
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 10 }}>
+            <label style={{ fontSize: 12 }}>
+              <span className="muted" style={{ display: "block", marginBottom: 3 }}>
+                Local Model
+              </span>
+              <select
+                value={localModel}
+                onChange={(e) => setLocalModel(e.target.value)}
+                style={{ width: "100%" }}
+              >
+                {(status?.local_models?.length ? status.local_models : ["qwen4-35b-oq6e-mtp", "inkling-2-mini-native"]).map(
+                  (m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ),
+                )}
+              </select>
+            </label>
+            <label style={{ fontSize: 12 }}>
+              <span className="muted" style={{ display: "block", marginBottom: 3 }}>
+                oMLX Server URL
+              </span>
+              <input
+                type="text"
+                value={omlxUrl}
+                onChange={(e) => setOmlxUrl(e.target.value)}
+                placeholder="http://127.0.0.1:8000"
+                style={{ width: "100%" }}
+              />
+            </label>
+          </div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={busy || isDeploying}
+              onClick={() => void handleConnectOmlx()}
+            >
+              {status?.quail_backend === "omlx" ? "Reconnect Local oMLX" : "Connect Local oMLX"}
+            </button>
+            {status?.quail_backend === "omlx" && (
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={busy || isDeploying}
+                onClick={() => void handleDisconnect()}
+              >
+                Disconnect
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Option 1: One-click Modal H100 */}

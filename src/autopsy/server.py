@@ -11,6 +11,7 @@ import re
 import secrets
 import shutil
 import sys
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,10 @@ from autopsy.agent import (
     propose_axial_codes_with_agent,
 )
 from autopsy.config import (
+    LOCAL_OMLX_DEFAULT_DEVICE,
+    LOCAL_OMLX_DEFAULT_MODEL,
+    LOCAL_OMLX_DEFAULT_URL,
+    LOCAL_OMLX_MODELS,
     Settings,
     clear_connection,
     get_settings,
@@ -148,7 +153,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "status": "ok",
             "storage_uri": cfg.storage_uri,
             "backend": executor.backend_mode,
+            "quail_backend": cfg.quail_backend,
             "quail_endpoint": cfg.quail_endpoint or "",
+            "omlx_base_url": cfg.omlx_base_url or "",
             "quail_model": cfg.quail_model,
             "quail_device": cfg.quail_device,
         }
@@ -280,11 +287,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 )
             rows: list[dict[str, Any]] = []
             metrics: dict[str, Any] = {}
-            async for batch, m in executor.execute_stream(
-                query_id=f"{dataset}:sql", sql=sql, tables=tbls, task_kind="sql"
-            ):
-                rows.extend(batch)
-                metrics = m
+            try:
+                async for batch, m in executor.execute_stream(
+                    query_id=f"{dataset}:sql:{uuid.uuid4().hex[:8]}", sql=sql, tables=tbls, task_kind="sql"
+                ):
+                    rows.extend(batch)
+                    metrics = m
+            except QuailUnavailableError:
+                raise
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Quail AI-SQL error: {exc}") from exc
             return _serialize_rows(rows, fmt, {"engine": "quail", "metrics": metrics, "rows": rows})
 
         try:
@@ -622,7 +634,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def quail_status() -> dict[str, Any]:
         return {
             "backend": executor.backend_mode,
+            "quail_backend": cfg.quail_backend,
             "endpoint": cfg.quail_endpoint or "",
+            "omlx_base_url": cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL,
+            "local_models": list(LOCAL_OMLX_MODELS),
             "model": cfg.quail_model,
             "device": cfg.quail_device,
             "has_token": bool(cfg.quail_server_token),
@@ -638,12 +653,43 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/v1/quail/connect")
     async def quail_connect(body: QuailConnectRequest) -> dict[str, Any]:
+        req_backend = (body.backend or "").strip().lower()
         ep = body.endpoint.strip().rstrip("/")
+
+        if req_backend == "omlx" or ep == "local://omlx":
+            cfg.quail_endpoint = None
+            cfg.quail_backend = "omlx"
+            cfg.omlx_base_url = (body.omlx_base_url or cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL).strip().rstrip("/")
+            cfg.quail_model = (body.model or LOCAL_OMLX_DEFAULT_MODEL).strip()
+            cfg.quail_device = (body.device or LOCAL_OMLX_DEFAULT_DEVICE).strip()
+            executor.close_local_session()
+            save_connection(cfg)
+
+            probe: dict[str, Any] = {"ok": True, "detail": "configured"}
+            if body.warm:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as http:
+                        r = await http.get(f"{cfg.omlx_base_url}/health")
+                        r.raise_for_status()
+                        probe = {"ok": True, "health": r.json()}
+                except Exception as exc:
+                    probe = {"ok": False, "error": str(exc)}
+            return {
+                "backend": executor.backend_mode,
+                "quail_backend": cfg.quail_backend,
+                "endpoint": cfg.quail_endpoint or "",
+                "omlx_base_url": cfg.omlx_base_url,
+                "model": cfg.quail_model,
+                "device": cfg.quail_device,
+                "probe": probe,
+            }
+
         if not (ep.startswith("http://") or ep.startswith("https://") or ep.startswith("grpc://") or ep.startswith("grpc+tls://")):
             raise HTTPException(
                 status_code=400,
-                detail="Endpoint must start with https://, http://, grpc://, or grpc+tls://",
+                detail="Endpoint must start with https://, http://, grpc://, or grpc+tls:// (or pass backend='omlx')",
             )
+        cfg.quail_backend = req_backend or "quail"
         cfg.quail_endpoint = ep
         if body.token is not None and body.token.strip():
             cfg.quail_server_token = body.token.strip()
@@ -651,6 +697,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.quail_model = body.model.strip()
         if body.device:
             cfg.quail_device = body.device.strip()
+        executor.close_local_session()
         save_connection(cfg)
 
         probe: dict[str, Any] = {"ok": True, "detail": "configured"}
@@ -682,6 +729,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return {
             "backend": executor.backend_mode,
+            "quail_backend": cfg.quail_backend,
             "endpoint": cfg.quail_endpoint,
             "model": cfg.quail_model,
             "device": cfg.quail_device,
@@ -691,9 +739,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/v1/quail/disconnect")
     async def quail_disconnect() -> dict[str, Any]:
         cfg.quail_endpoint = None
+        cfg.quail_backend = "quail"
+        executor.close_local_session()
         clear_connection(cfg)
         return {
             "backend": executor.backend_mode,
+            "quail_backend": cfg.quail_backend,
             "endpoint": "",
             "model": cfg.quail_model,
             "device": cfg.quail_device,
