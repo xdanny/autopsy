@@ -657,12 +657,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ep = body.endpoint.strip().rstrip("/")
 
         if req_backend == "omlx" or ep == "local://omlx":
+            if executor._get_registered_backend("omlx") is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Quail backend 'omlx' is not registered in the installed quail package.",
+                )
             cfg.quail_endpoint = None
             cfg.quail_backend = "omlx"
             cfg.omlx_base_url = (body.omlx_base_url or cfg.omlx_base_url or LOCAL_OMLX_DEFAULT_URL).strip().rstrip("/")
             cfg.quail_model = (body.model or LOCAL_OMLX_DEFAULT_MODEL).strip()
             cfg.quail_device = (body.device or LOCAL_OMLX_DEFAULT_DEVICE).strip()
-            executor.close_local_session()
+            await asyncio.to_thread(executor.reset_local_backend)
             save_connection(cfg)
 
             probe: dict[str, Any] = {"ok": True, "detail": "configured"}
@@ -697,7 +702,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             cfg.quail_model = body.model.strip()
         if body.device:
             cfg.quail_device = body.device.strip()
-        executor.close_local_session()
+        await asyncio.to_thread(executor.reset_local_backend)
         save_connection(cfg)
 
         probe: dict[str, Any] = {"ok": True, "detail": "configured"}
@@ -740,7 +745,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def quail_disconnect() -> dict[str, Any]:
         cfg.quail_endpoint = None
         cfg.quail_backend = "quail"
-        executor.close_local_session()
+        await asyncio.to_thread(executor.reset_local_backend)
         clear_connection(cfg)
         return {
             "backend": executor.backend_mode,

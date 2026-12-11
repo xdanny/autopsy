@@ -523,6 +523,12 @@ class ErrorAnalysisLoop:
                         if direct_norm:
                             await _ingest_normalized(direct_norm)
 
+                    if int(step1_metrics.get("unmatched") or 0) > 0:
+                        raise RuntimeError(
+                            f"Quail AI.CLASSIFY dropped {int(step1_metrics['unmatched'])} unmatched window(s); "
+                            "refusing to mark affected traces as clean."
+                        )
+
                     if classified_other:
                         other_rows = [
                             w for w in window_tbl.to_pylist()
@@ -531,6 +537,7 @@ class ErrorAnalysisLoop:
                         if other_rows:
                             other_tbl = pa.Table.from_pylist(other_rows, schema=window_tbl.schema)
                             step2_metrics: dict[str, Any] = {}
+                            mapped_wids: set[str] = set()
                             async for map_batch, metrics in self.executor.execute_stream(
                                 query_id=f"{query_id}:map",
                                 sql=compiled["map_sql"],
@@ -549,6 +556,8 @@ class ErrorAnalysisLoop:
                                 merged_norm = []
                                 for mrow in map_batch:
                                     wid = str(mrow.get("window_id") or "")
+                                    if wid:
+                                        mapped_wids.add(wid)
                                     base = classified_other.get(wid) or {}
                                     combined = {
                                         **base,
@@ -558,6 +567,11 @@ class ErrorAnalysisLoop:
                                     merged_norm.append(normalize_open_code_row(combined, row_lookup))
                                 if merged_norm:
                                     await _ingest_normalized(merged_norm)
+                            missing_wids = set(classified_other.keys()) - mapped_wids
+                            if missing_wids:
+                                raise RuntimeError(
+                                    f"Quail AI.MAP omitted {len(missing_wids)} requested other_new_issue window(s)."
+                                )
                 else:
                     # One query over every 4-turn window. Quail reads the whole table;
                     # splitting it into per-trace slices crashes its deduplicator.
@@ -731,6 +745,8 @@ class ErrorAnalysisLoop:
                 matched_by_code: dict[str, set[str]] = {}
                 accum_metrics: dict[str, Any] = {}
                 for idx, (ac, single_sql) in enumerate(per_code_sqls, 1):
+                    if self.executor.is_cancelled(query_id):
+                        raise asyncio.CancelledError()
                     hits: set[str] = set()
                     step_metrics: dict[str, Any] = {}
                     async for batch_rows, metrics in self.executor.execute_stream(
@@ -741,11 +757,15 @@ class ErrorAnalysisLoop:
                         task_kind="sql",
                         context={"rows": windows, "axial_codes": [ac]},
                     ):
+                        if self.executor.is_cancelled(query_id):
+                            raise asyncio.CancelledError()
                         step_metrics = metrics
                         for row in batch_rows:
                             tid = str(row.get("trace_id") or "")
                             if tid:
                                 hits.add(tid)
+                    if self.executor.is_cancelled(query_id):
+                        raise asyncio.CancelledError()
                     matched_by_code[ac["axial_code_id"]] = hits
                     accum_metrics = _merge_metrics(
                         accum_metrics, step_metrics, time.monotonic() - started
@@ -831,6 +851,9 @@ class ErrorAnalysisLoop:
             raise
         finally:
             self._active_state.pop(store.slug, None)
+
+        if self.executor.is_cancelled(query_id):
+            raise asyncio.CancelledError()
 
         written = await store.set_trace_axial_codes(new_links, replace_all=True)
         run_row = {

@@ -359,3 +359,97 @@ def test_render_trace_turns_populates_divergence_when_behavior_text_absent() -> 
     assert "TOOL_CALL lookup_booking" in rendered
     assert "TOOL_ERR lookup_booking: not found" in rendered
 
+
+def test_explicit_cli_backend_and_model_never_overwritten_by_saved_connection(tmp_path: Path) -> None:
+    saved = Settings(
+        storage_uri=str(tmp_path),
+        quail_backend="omlx",
+        quail_model="qwen4-35b-oq6e-mtp",
+        quail_device="apple-m5-pro-64gb",
+    )
+    save_connection(saved)
+
+    # Explicit `--backend quail` must not be overwritten by saved omlx connection
+    cfg_quail = Settings(storage_uri=str(tmp_path))
+    _apply_quail_cli_options(
+        cfg_quail,
+        storage=None,
+        quail_endpoint=None,
+        backend="quail",
+        omlx_url=None,
+        model=None,
+        device=None,
+    )
+    load_saved_connection(cfg_quail)
+    assert cfg_quail.quail_backend == "quail"
+
+    # Explicit `--model inkling-2-mini-native` must survive saved qwen4 connection
+    cfg_ink = Settings(storage_uri=str(tmp_path))
+    _apply_quail_cli_options(
+        cfg_ink,
+        storage=None,
+        quail_endpoint=None,
+        backend=None,
+        omlx_url=None,
+        model="inkling-2-mini-native",
+        device=None,
+    )
+    load_saved_connection(cfg_ink)
+    assert cfg_ink.quail_backend == "omlx"
+    assert cfg_ink.quail_model == "inkling-2-mini-native"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_axial_apply_preserves_existing_links(tmp_path: Path) -> None:
+    cfg = Settings(
+        storage_uri=str(tmp_path),
+        quail_backend="omlx",
+        quail_model=LOCAL_OMLX_DEFAULT_MODEL,
+        quail_device=LOCAL_OMLX_DEFAULT_DEVICE,
+    )
+    store = DatasetStore("cancel-axial", str(tmp_path / "cancel-axial"))
+    await seed_demo_dataset(store)
+    before_links = len(store.read_rows("trace_axial_codes"))
+    assert before_links > 0
+
+    class _CancellingExecutor(_FakeRequestExecutor):
+        async def execute_stream(self, **kwargs):
+            # Simulate parent query cancellation mid-run
+            parent_qid = kwargs["query_id"].rsplit(":", 1)[0]
+            self.cancel(parent_qid)
+            async for item in super().execute_stream(**kwargs):
+                yield item
+
+    executor = _CancellingExecutor(cfg)
+    loop = ErrorAnalysisLoop(cfg, executor, EventBus())
+    with pytest.raises(BaseException):
+        await loop.apply_axial_codes_with_quail(store)
+    assert len(store.read_rows("trace_axial_codes")) == before_links
+
+
+@pytest.mark.asyncio
+async def test_unmatched_classify_raises_instead_of_marking_clean(tmp_path: Path) -> None:
+    cfg = Settings(
+        storage_uri=str(tmp_path),
+        quail_backend="omlx",
+        quail_model=LOCAL_OMLX_DEFAULT_MODEL,
+        quail_device=LOCAL_OMLX_DEFAULT_DEVICE,
+    )
+    store = DatasetStore("unmatched-cls", str(tmp_path / "unmatched-cls"))
+    await seed_demo_dataset(store)
+
+    class _UnmatchedExecutor(_FakeRequestExecutor):
+        async def execute_stream(self, **kwargs):
+            yield [], {
+                "backend": "quail-local",
+                "engine_backend": "omlx",
+                "unmatched": 2,
+                "usd_per_query": 0.0,
+            }
+
+    loop = ErrorAnalysisLoop(cfg, _UnmatchedExecutor(cfg), EventBus())
+    run = await loop.start_open_coding_run(store, mode="uncoded_first", limit=2, await_completion=True)
+    assert run["status"] == "failed"
+    assert "unmatched" in run["error_message"].lower()
+
+

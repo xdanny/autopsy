@@ -37,20 +37,26 @@ def _apply_quail_cli_options(
 ) -> None:
     if storage:
         cfg.storage_uri = storage
+        cfg.model_fields_set.add("storage_uri")
     if quail_endpoint:
         cfg.quail_endpoint = quail_endpoint
+        cfg.model_fields_set.add("quail_endpoint")
     if omlx_url:
         cfg.omlx_base_url = omlx_url
+        cfg.model_fields_set.add("omlx_base_url")
     if backend:
         cfg.quail_backend = backend.strip()
+        cfg.model_fields_set.add("quail_backend")
         if cfg.quail_backend != "quail" and not quail_endpoint:
             cfg.quail_endpoint = None
     if model:
         cfg.quail_model = model
+        cfg.model_fields_set.add("quail_model")
     elif cfg.quail_backend == "omlx" and cfg.quail_model == "qwen4-35b-a3b-fp8":
         cfg.quail_model = LOCAL_OMLX_DEFAULT_MODEL
     if device:
         cfg.quail_device = device
+        cfg.model_fields_set.add("quail_device")
     elif cfg.quail_backend == "omlx" and cfg.quail_device == "h100-sxm":
         cfg.quail_device = LOCAL_OMLX_DEFAULT_DEVICE
 

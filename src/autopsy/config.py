@@ -55,7 +55,13 @@ def connection_file(storage_uri: str) -> Path | None:
 
 
 def load_saved_connection(cfg: Settings, *, force: bool = False) -> None:
-    if not force and (cfg.quail_endpoint or (cfg.quail_backend and cfg.quail_backend != "quail")):
+    explicit = set(cfg.model_fields_set)
+    if not force and (
+        cfg.quail_endpoint
+        or "quail_endpoint" in explicit
+        or "quail_backend" in explicit
+        or (cfg.quail_backend and cfg.quail_backend != "quail")
+    ):
         return
     path = connection_file(cfg.storage_uri)
     if path is None or not path.exists():
@@ -64,17 +70,17 @@ def load_saved_connection(cfg: Settings, *, force: bool = False) -> None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return
-    if data.get("backend"):
+    if data.get("backend") and (force or "quail_backend" not in explicit):
         cfg.quail_backend = str(data["backend"]).strip()
-    if data.get("endpoint"):
+    if data.get("endpoint") and (force or "quail_endpoint" not in explicit):
         cfg.quail_endpoint = str(data["endpoint"]).strip()
-    if data.get("omlx_base_url") and (force or not cfg.omlx_base_url):
+    if data.get("omlx_base_url") and (force or (not cfg.omlx_base_url and "omlx_base_url" not in explicit)):
         cfg.omlx_base_url = str(data["omlx_base_url"]).strip()
-    if data.get("token") and (force or not cfg.quail_server_token):
+    if data.get("token") and (force or (not cfg.quail_server_token and "quail_server_token" not in explicit)):
         cfg.quail_server_token = str(data["token"]).strip()
-    if data.get("model"):
+    if data.get("model") and (force or "quail_model" not in explicit):
         cfg.quail_model = str(data["model"]).strip()
-    if data.get("device"):
+    if data.get("device") and (force or "quail_device" not in explicit):
         cfg.quail_device = str(data["device"]).strip()
 
 
