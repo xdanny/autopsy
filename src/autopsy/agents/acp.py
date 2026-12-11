@@ -40,7 +40,9 @@ from autopsy.store import DatasetStore
 
 
 def _opencode_permission_config() -> str:
-    rules = {"*": "deny", **{f"autopsy_{tool}": "allow" for tool in CHAT_ALLOWED_MCP_TOOLS}}
+    # Route all non-Autopsy tools through ACP request_permission (which denies them fail-closed)
+    # without stripping built-in tool schemas that OpenCode's gateway requires.
+    rules = {"*": "ask", **{f"autopsy_{tool}": "allow" for tool in CHAT_ALLOWED_MCP_TOOLS}}
     return json.dumps({"permission": rules})
 
 

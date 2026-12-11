@@ -1275,11 +1275,11 @@ async def test_acp_permissions(cfg, fake_acp, monkeypatch):
         expected for _, _, expected in cases
     ]
     assert [c["code"] for c in calls(log, "unavailable")] == [-32601] * 7
-    # OpenCode preset must launch in --pure mode with a deny-all-except-autopsy policy
+    # OpenCode preset must launch in --pure mode routing non-Autopsy tools to ACP permission denial
     (init,) = calls(log, "initialize")
     assert init["argv"] == ["acp", "--pure"]
     oc_policy = json.loads(init["opencode_config"])
-    assert oc_policy["permission"]["*"] == "deny"
+    assert oc_policy["permission"]["*"] == "ask"
     assert oc_policy["permission"]["autopsy_ea_run_sql"] == "allow"
     assert "autopsy_ea_delete_note" not in oc_policy["permission"]
 
