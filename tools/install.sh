@@ -110,4 +110,4 @@ fi
 git -C "$QUAIL_DIR" checkout -q "$TARGET_HEAD"
 echo "No prebuilt _quail_native wheel found on recent $QUAIL_BRANCH commits ($platform); compiling from $QUAIL_DIR (${TARGET_HEAD:0:8})."
 uv sync --extra dev --no-install-package quail-engine "$@"
-exec uv pip install --python .venv/bin/python --no-deps "$PWD/$QUAIL_DIR"
+exec uv pip install --python .venv/bin/python "$PWD/$QUAIL_DIR"
