@@ -12,8 +12,65 @@ from typing import Any
 import pyarrow as pa
 
 from autopsy.config import Settings
-from autopsy.quail_exec import ExplainSummary, QuailExecutor
+from autopsy.quail_exec import ExplainSummary, QuailExecutor, normalize_open_code_row
 from autopsy.store import DatasetStore, utc_now
+
+
+def _render_trace_turns(detail: dict[str, Any], *, limit: int = 4000) -> str:
+    """Format a trace detail's turns when `behavior_text` is omitted from get_trace_detail()."""
+    existing = (detail.get("behavior_text") or "").strip()
+    if existing:
+        return existing[:limit]
+    lines: list[str] = []
+    for turn in detail.get("turns") or []:
+        tnum = turn.get("turn", 0)
+        role = turn.get("role", "")
+        parts: list[str] = []
+        for sp in turn.get("spans") or []:
+            kind = sp.get("kind", "")
+            if kind == "system":
+                continue
+            name = sp.get("name", "")
+            content = (sp.get("content") or "").strip().replace("\n", " ")[:400]
+            if kind == "tool_call":
+                parts.append(f"TOOL_CALL {name}({content})")
+            elif kind == "tool_result":
+                prefix = "TOOL_ERR" if sp.get("is_error") else "TOOL_RES"
+                parts.append(f"{prefix} {name}: {content}")
+            elif content:
+                parts.append(f"{kind}: {content}")
+        if parts:
+            lines.append(f"[TURN {tnum} {role}] " + " | ".join(parts))
+    return "\n".join(lines)[:limit]
+
+
+def _merge_metrics(acc: dict[str, Any], delta: dict[str, Any], wall_s: float) -> dict[str, Any]:
+    """Accumulate additive token/request/cost counters across multi-step Quail runs."""
+    out = {**acc, **delta, "wall_s": round(wall_s, 3)}
+    for key in (
+        "fresh_tokens",
+        "cached_tokens",
+        "requests",
+        "matched_prompt_tokens",
+        "prefix_tokens",
+        "deduplicated_tokens",
+        "drafted_tokens",
+        "accepted_draft_tokens",
+        "draft_cycles",
+        "forced_tokens",
+        "scored_requests",
+        "prefill_micros",
+        "decode_micros",
+        "wall_micros",
+    ):
+        if key in acc or key in delta:
+            out[key] = int(acc.get(key) or 0) + int(delta.get(key) or 0)
+    if "usd_per_query" in acc or "usd_per_query" in delta:
+        out["usd_per_query"] = round(
+            float(acc.get("usd_per_query") or 0.0) + float(delta.get("usd_per_query") or 0.0),
+            6,
+        )
+    return out
 
 
 def compute_structural_divergence(left_detail: dict[str, Any], right_detail: dict[str, Any]) -> int:
@@ -90,6 +147,7 @@ class PromptCompiler:
         *,
         max_tokens: int = 48,
         target_view: str = "trace_windows",
+        request_backend: bool = False,
     ) -> dict[str, Any]:
         exemplars = [n for n in notes if n.get("is_exemplar", True)][:12]
         lines = [
@@ -113,18 +171,39 @@ class PromptCompiler:
         ).replace("'", "''")
 
         stabilized = [c for c in known_codes if c and c not in ("no_issue", "other_new_issue")][:8]
+        classify_sql: str | None = None
+        map_sql: str | None = None
+        is_two_step = False
         if len(stabilized) >= 2:
             cats = stabilized + ["no_issue", "other_new_issue"]
             cats_sql = ", ".join(f"'{c.replace(chr(39), chr(39)*2)}'" for c in cats)
-            sql = (
-                f"SELECT w.window_id, w.trace_id, w.start_turn, w.end_turn,\n"
-                f"       AI.CLASSIFY(w.window_text, [{cats_sql}]) AS known_code,\n"
-                f"       CASE WHEN AI.CLASSIFY(w.window_text, [{cats_sql}]) = 'other_new_issue'\n"
-                f"            THEN AI.MAP(w.window_text, '{escaped_instr}', {max_tokens})\n"
-                f"       END AS open_code\n"
-                f"FROM {target_view} w\n"
-                f"WHERE AI.IF(PROMPT('{gate_prompt}', w.window_text));"
-            )
+            if request_backend:
+                is_two_step = True
+                classify_sql = (
+                    f"SELECT w.window_id, w.trace_id, w.start_turn, w.end_turn,\n"
+                    f"       AI.CLASSIFY(w.window_text, [{cats_sql}]) AS known_code\n"
+                    f"FROM {target_view} w\n"
+                    f"WHERE AI.IF(PROMPT('{gate_prompt}', w.window_text));"
+                )
+                map_sql = (
+                    f"SELECT w.window_id, w.trace_id, w.start_turn, w.end_turn,\n"
+                    f"       AI.MAP(w.window_text, '{escaped_instr}', {max_tokens}) AS open_code\n"
+                    f"FROM other_windows w;"
+                )
+                sql = (
+                    f"-- Step 1: gated classification\n{classify_sql}\n\n"
+                    f"-- Step 2: map windows classified as other_new_issue\n{map_sql}"
+                )
+            else:
+                sql = (
+                    f"SELECT w.window_id, w.trace_id, w.start_turn, w.end_turn,\n"
+                    f"       AI.CLASSIFY(w.window_text, [{cats_sql}]) AS known_code,\n"
+                    f"       CASE WHEN AI.CLASSIFY(w.window_text, [{cats_sql}]) = 'other_new_issue'\n"
+                    f"            THEN AI.MAP(w.window_text, '{escaped_instr}', {max_tokens})\n"
+                    f"       END AS open_code\n"
+                    f"FROM {target_view} w\n"
+                    f"WHERE AI.IF(PROMPT('{gate_prompt}', w.window_text));"
+                )
         else:
             sql = (
                 f"SELECT w.window_id, w.trace_id, w.start_turn, w.end_turn,\n"
@@ -137,10 +216,23 @@ class PromptCompiler:
         return {
             "instruction_text": instruction,
             "compiled_sql": sql,
+            "classify_sql": classify_sql,
+            "map_sql": map_sql,
+            "is_two_step": is_two_step,
             "exemplar_ids": [n["annotation_id"] for n in exemplars],
             "max_tokens": max_tokens,
             "prompt_hash": prompt_hash,
         }
+
+    def compile_axial_apply_single(self, axial_code: dict[str, Any]) -> str:
+        """Compile a single WHERE AI.IF Quail query for one active axial code (request-backend safe)."""
+        name = str(axial_code["name"]).replace("'", "''")
+        desc = str(axial_code.get("definition") or axial_code["name"]).replace("'", "''")
+        return (
+            "SELECT t.trace_id\n"
+            "FROM coding_windows t\n"
+            f"WHERE AI.IF(PROMPT('Does this trace window exhibit \"{name}\" ({desc})? {{0}}', t.span_window));"
+        )
 
     def compile_axial_apply(self, axial_codes: list[dict[str, Any]]) -> str:
         """Compile a single fused multi-AI.IF Quail query over open codes + evidence span windows."""
@@ -191,8 +283,9 @@ class ErrorAnalysisLoop:
     ) -> dict[str, Any]:
         notes = store.list_annotations()
         known = [c["raw_code"] for c in store.list_active_open_codes()[:6]]
+        is_req = bool(getattr(self.executor, "is_request_backend", False))
         compiled = self.compiler.compile_open_coding(
-            notes, known, max_tokens=self.settings.quail_max_tokens
+            notes, known, max_tokens=self.settings.quail_max_tokens, request_backend=is_req
         )
         explain_dict: dict[str, Any] = {
             "plan_text": "",
@@ -206,7 +299,8 @@ class ErrorAnalysisLoop:
         }
         if include_explain:
             win_tbl = store.build_trace_windows()
-            explain = self.executor.explain(compiled["compiled_sql"], {"trace_windows": win_tbl})
+            explain_sql = compiled["classify_sql"] if compiled.get("is_two_step") else compiled["compiled_sql"]
+            explain = self.executor.explain(explain_sql, {"trace_windows": win_tbl})
             explain_dict = {
                 "plan_text": explain.plan_text,
                 "estimated_rows": explain.estimated_rows,
@@ -272,8 +366,9 @@ class ErrorAnalysisLoop:
 
         notes = store.list_annotations()
         known = [c["raw_code"] for c in store.list_active_open_codes()[:6]]
+        is_req = bool(getattr(self.executor, "is_request_backend", False))
         compiled = self.compiler.compile_open_coding(
-            notes, known, max_tokens=self.settings.quail_max_tokens
+            notes, known, max_tokens=self.settings.quail_max_tokens, request_backend=is_req
         )
         pv = await store.add_prompt_version({"kind": "open_code", **compiled})
 
@@ -297,7 +392,8 @@ class ErrorAnalysisLoop:
             target_rows = target_rows[: self.settings.auto_pilot_limit]
 
         window_tbl = store.build_trace_windows(target_rows, window_size=4, stride=4)
-        explain: ExplainSummary = self.executor.explain(compiled["compiled_sql"], {"trace_windows": window_tbl})
+        explain_sql = compiled["classify_sql"] if compiled.get("is_two_step") else compiled["compiled_sql"]
+        explain: ExplainSummary = self.executor.explain(explain_sql, {"trace_windows": window_tbl})
 
         run_id = f"run_{uuid.uuid4().hex[:10]}"
         query_id = f"{store.slug}:{run_id}"
@@ -369,62 +465,144 @@ class ErrorAnalysisLoop:
                     return
 
             pulse = asyncio.create_task(_pulse())
-            try:
-                # One query over every 4-turn window. Quail reads the whole table;
-                # splitting it into per-trace slices crashes its deduplicator.
-                async for batch_rows, metrics in self.executor.execute_stream(
-                    query_id=query_id,
-                    sql=compiled["compiled_sql"],
-                    tables={"trace_windows": window_tbl},
-                    batch_rows=32,
-                    task_kind="open_code",
-                    context={"rows": target_rows, "notes": notes},
-                ):
-                    last_metrics = {**metrics, "wall_s": round(time.monotonic() - started, 3)}
-                    if not batch_rows:
-                        _remember(last_metrics)
+            async def _ingest_normalized(batch_rows: list[dict[str, Any]]) -> None:
+                nonlocal completed
+                fresh_for_batch: list[dict[str, Any]] = []
+                for r in batch_rows:
+                    tid = r.get("trace_id") or ""
+                    if not tid or r.get("state") == "no_issue":
                         continue
-                    fresh_for_batch: list[dict[str, Any]] = []
-                    for r in batch_rows:
-                        tid = r.get("trace_id") or ""
-                        if not tid or r.get("state") == "no_issue":
-                            continue
-                        prev = coded_traces.get(tid)
-                        ev_t = int(r.get("evidence_turn") or 0)
-                        if prev is None or (
-                            ev_t > 0 and (prev.get("evidence_turn", 0) == 0 or ev_t < prev["evidence_turn"])
-                        ):
-                            coded_traces[tid] = r
-                            fresh_for_batch.append(
-                                {
-                                    "run_id": run_id,
-                                    "prompt_version_id": pv["prompt_version_id"],
-                                    "trace_id": tid,
-                                    "state": r.get("state", "coded"),
-                                    "raw_code": r.get("raw_code", ""),
-                                    "explanation": r.get("explanation", ""),
-                                    "evidence_turn": ev_t,
-                                    "evidence_quote": r.get("evidence_quote", ""),
-                                }
-                            )
-                    if not fresh_for_batch:
-                        _remember(last_metrics)
-                        continue
-                    stamped = await store.append_code_batch(fresh_for_batch)
-                    completed = len(coded_traces)
+                    prev = coded_traces.get(tid)
+                    ev_t = int(r.get("evidence_turn") or 0)
+                    if prev is None or (
+                        ev_t > 0 and (prev.get("evidence_turn", 0) == 0 or ev_t < prev["evidence_turn"])
+                    ):
+                        coded_traces[tid] = r
+                        fresh_for_batch.append(
+                            {
+                                "run_id": run_id,
+                                "prompt_version_id": pv["prompt_version_id"],
+                                "trace_id": tid,
+                                "state": r.get("state", "coded"),
+                                "raw_code": r.get("raw_code", ""),
+                                "explanation": r.get("explanation", ""),
+                                "evidence_turn": ev_t,
+                                "evidence_quote": r.get("evidence_quote", ""),
+                            }
+                        )
+                if not fresh_for_batch:
                     _remember(last_metrics)
-                    self.bus.publish(
-                        store.slug,
-                        "code_batch",
-                        {
-                            "run_id": run_id,
-                            "run_type": run_row["run_type"],
-                            "completed_rows": completed,
-                            "total_rows": len(target_rows),
-                            "codes": stamped,
-                            "metrics": last_metrics,
-                        },
-                    )
+                    return
+                stamped = await store.append_code_batch(fresh_for_batch)
+                completed = len(coded_traces)
+                _remember(last_metrics)
+                self.bus.publish(
+                    store.slug,
+                    "code_batch",
+                    {
+                        "run_id": run_id,
+                        "run_type": run_row["run_type"],
+                        "completed_rows": completed,
+                        "total_rows": len(target_rows),
+                        "codes": stamped,
+                        "metrics": last_metrics,
+                    },
+                )
+
+            try:
+                if compiled.get("is_two_step") and compiled.get("classify_sql") and compiled.get("map_sql"):
+                    row_lookup = {r["trace_id"]: r for r in target_rows if "trace_id" in r}
+                    classified_other: dict[str, dict[str, Any]] = {}
+                    step1_metrics: dict[str, Any] = {}
+                    async for raw_batch, metrics in self.executor.execute_stream(
+                        query_id=f"{query_id}:classify",
+                        sql=compiled["classify_sql"],
+                        tables={"trace_windows": window_tbl},
+                        batch_rows=32,
+                        task_kind="sql",
+                        context={"rows": target_rows, "notes": notes},
+                    ):
+                        step1_metrics = {**metrics, "wall_s": round(time.monotonic() - started, 3)}
+                        last_metrics = step1_metrics
+                        if not raw_batch:
+                            _remember(last_metrics)
+                            continue
+                        direct_norm: list[dict[str, Any]] = []
+                        for row in raw_batch:
+                            known_code = str(row.get("known_code") or "").strip()
+                            wid = str(row.get("window_id") or "")
+                            if known_code.lower() == "other_new_issue" and wid:
+                                classified_other[wid] = row
+                            else:
+                                direct_norm.append(normalize_open_code_row(row, row_lookup))
+                        if direct_norm:
+                            await _ingest_normalized(direct_norm)
+
+                    if int(step1_metrics.get("unmatched") or 0) > 0:
+                        raise RuntimeError(
+                            f"Quail AI.CLASSIFY dropped {int(step1_metrics['unmatched'])} unmatched window(s); "
+                            "refusing to mark affected traces as clean."
+                        )
+
+                    if classified_other:
+                        other_rows = [
+                            w for w in window_tbl.to_pylist()
+                            if str(w.get("window_id") or "") in classified_other
+                        ]
+                        if other_rows:
+                            other_tbl = pa.Table.from_pylist(other_rows, schema=window_tbl.schema)
+                            step2_metrics: dict[str, Any] = {}
+                            mapped_wids: set[str] = set()
+                            async for map_batch, metrics in self.executor.execute_stream(
+                                query_id=f"{query_id}:map",
+                                sql=compiled["map_sql"],
+                                tables={"other_windows": other_tbl},
+                                batch_rows=32,
+                                task_kind="sql",
+                                context={"rows": target_rows, "notes": notes},
+                            ):
+                                step2_metrics = metrics
+                                last_metrics = _merge_metrics(
+                                    step1_metrics, step2_metrics, time.monotonic() - started
+                                )
+                                if not map_batch:
+                                    _remember(last_metrics)
+                                    continue
+                                merged_norm = []
+                                for mrow in map_batch:
+                                    wid = str(mrow.get("window_id") or "")
+                                    if wid:
+                                        mapped_wids.add(wid)
+                                    base = classified_other.get(wid) or {}
+                                    combined = {
+                                        **base,
+                                        **mrow,
+                                        "known_code": "other_new_issue",
+                                    }
+                                    merged_norm.append(normalize_open_code_row(combined, row_lookup))
+                                if merged_norm:
+                                    await _ingest_normalized(merged_norm)
+                            missing_wids = set(classified_other.keys()) - mapped_wids
+                            if missing_wids:
+                                raise RuntimeError(
+                                    f"Quail AI.MAP omitted {len(missing_wids)} requested other_new_issue window(s)."
+                                )
+                else:
+                    # One query over every 4-turn window. Quail reads the whole table;
+                    # splitting it into per-trace slices crashes its deduplicator.
+                    async for batch_rows, metrics in self.executor.execute_stream(
+                        query_id=query_id,
+                        sql=compiled["compiled_sql"],
+                        tables={"trace_windows": window_tbl},
+                        batch_rows=32,
+                        task_kind="open_code",
+                        context={"rows": target_rows, "notes": notes},
+                    ):
+                        last_metrics = {**metrics, "wall_s": round(time.monotonic() - started, 3)}
+                        if not batch_rows:
+                            _remember(last_metrics)
+                            continue
+                        await _ingest_normalized(batch_rows)
                 # Any trace with zero flagged windows across all turns is cleanly marked no_issue
                 unflagged = [
                     {
@@ -517,7 +695,13 @@ class ErrorAnalysisLoop:
         self.executor.require_available()
         axial_codes = store.list_axial_codes()
         active = [a for a in axial_codes if a["status"] == "active"]
-        sql = self.compiler.compile_axial_apply(active)
+        is_req = bool(getattr(self.executor, "is_request_backend", False))
+        per_code_sqls: list[tuple[dict[str, Any], str]] = []
+        if is_req and active:
+            per_code_sqls = [(a, self.compiler.compile_axial_apply_single(a)) for a in active]
+            sql = "\n\n".join(f"-- Axial code: {a['slug']}\n{q}" for a, q in per_code_sqls)
+        else:
+            sql = self.compiler.compile_axial_apply(active)
 
         traces = store.read_rows("traces")
         codes_by_trace = {r["trace_id"]: r for r in store.read_rows("codes") if r.get("is_active", True)}
@@ -546,11 +730,13 @@ class ErrorAnalysisLoop:
         query_id = f"{store.slug}:{run_id}"
         now = utc_now()
         window_tbl = pa.Table.from_pylist(windows) if windows else pa.table({"trace_id": [], "span_window": []})
-        explain = self.executor.explain(sql, {"coding_windows": window_tbl})
+        explain_sql = per_code_sqls[0][1] if per_code_sqls else sql
+        explain = self.executor.explain(explain_sql, {"coding_windows": window_tbl})
 
         new_links: list[dict[str, Any]] = []
         last_metrics: dict[str, Any] = {}
         completed = 0
+        started = time.monotonic()
         self._active_state[store.slug] = {
             "run_id": run_id,
             "quail_query_id": query_id,
@@ -567,44 +753,110 @@ class ErrorAnalysisLoop:
             {"run_id": run_id, "run_type": "axial_apply", "total_rows": len(windows), "sql_text": sql},
         )
         try:
-            async for batch_rows, metrics in self.executor.execute_stream(
-                query_id=query_id,
-                sql=sql,
-                tables={"coding_windows": window_tbl},
-                batch_rows=64,
-                task_kind="axial_apply",
-                context={"rows": windows, "axial_codes": active},
-            ):
-                last_metrics = metrics
-                completed += len(batch_rows)
-                if store.slug in self._active_state:
-                    self._active_state[store.slug]["completed_rows"] = completed
-                    self._active_state[store.slug]["metrics"] = metrics
-                self.bus.publish(
-                    store.slug,
-                    "run_progress",
-                    {
-                        "run_id": run_id,
-                        "run_type": "axial_apply",
-                        "completed_rows": completed,
-                        "total_rows": len(windows),
-                        "metrics": metrics,
-                    },
-                )
-                for row in batch_rows:
-                    for m in row.get("matches", []):
-                        new_links.append(
-                            {
-                                "trace_id": row["trace_id"],
-                                "axial_code_id": m["axial_code_id"],
-                                "axial_slug": m["axial_slug"],
-                                "source": "quail_if",
-                                "run_id": run_id,
-                                "confidence": m.get("confidence", 0.92),
-                                "evidence_turn": m.get("evidence_turn", 0),
-                                "evidence_quote": m.get("evidence_quote", ""),
-                            }
-                        )
+            if not active or not windows:
+                completed = len(windows)
+            elif per_code_sqls:
+                row_lookup = {w["trace_id"]: w for w in windows}
+                matched_by_code: dict[str, set[str]] = {}
+                accum_metrics: dict[str, Any] = {}
+                for idx, (ac, single_sql) in enumerate(per_code_sqls, 1):
+                    if self.executor.is_cancelled(query_id):
+                        raise asyncio.CancelledError()
+                    hits: set[str] = set()
+                    step_metrics: dict[str, Any] = {}
+                    async for batch_rows, metrics in self.executor.execute_stream(
+                        query_id=f"{query_id}:ax_{ac['slug']}",
+                        sql=single_sql,
+                        tables={"coding_windows": window_tbl},
+                        batch_rows=64,
+                        task_kind="sql",
+                        context={"rows": windows, "axial_codes": [ac]},
+                    ):
+                        if self.executor.is_cancelled(query_id):
+                            raise asyncio.CancelledError()
+                        step_metrics = metrics
+                        for row in batch_rows:
+                            tid = str(row.get("trace_id") or "")
+                            if tid:
+                                hits.add(tid)
+                    if self.executor.is_cancelled(query_id):
+                        raise asyncio.CancelledError()
+                    matched_by_code[ac["axial_code_id"]] = hits
+                    accum_metrics = _merge_metrics(
+                        accum_metrics, step_metrics, time.monotonic() - started
+                    )
+                    last_metrics = accum_metrics
+                    completed = int((idx / len(per_code_sqls)) * len(windows))
+                    if store.slug in self._active_state:
+                        self._active_state[store.slug]["completed_rows"] = completed
+                        self._active_state[store.slug]["metrics"] = last_metrics
+                    self.bus.publish(
+                        store.slug,
+                        "run_progress",
+                        {
+                            "run_id": run_id,
+                            "run_type": "axial_apply",
+                            "completed_rows": completed,
+                            "total_rows": len(windows),
+                            "metrics": last_metrics,
+                        },
+                    )
+                for w in windows:
+                    tid = w["trace_id"]
+                    src = row_lookup[tid]
+                    for ac in active:
+                        if tid in matched_by_code.get(ac["axial_code_id"], ()):
+                            new_links.append(
+                                {
+                                    "trace_id": tid,
+                                    "axial_code_id": ac["axial_code_id"],
+                                    "axial_slug": ac["slug"],
+                                    "source": "quail_if",
+                                    "run_id": run_id,
+                                    "confidence": 1.0,
+                                    "evidence_turn": src.get("evidence_turn", 0),
+                                    "evidence_quote": src.get("evidence_quote", ""),
+                                }
+                            )
+            else:
+                async for batch_rows, metrics in self.executor.execute_stream(
+                    query_id=query_id,
+                    sql=sql,
+                    tables={"coding_windows": window_tbl},
+                    batch_rows=64,
+                    task_kind="axial_apply",
+                    context={"rows": windows, "axial_codes": active},
+                ):
+                    last_metrics = metrics
+                    completed += len(batch_rows)
+                    if store.slug in self._active_state:
+                        self._active_state[store.slug]["completed_rows"] = completed
+                        self._active_state[store.slug]["metrics"] = metrics
+                    self.bus.publish(
+                        store.slug,
+                        "run_progress",
+                        {
+                            "run_id": run_id,
+                            "run_type": "axial_apply",
+                            "completed_rows": completed,
+                            "total_rows": len(windows),
+                            "metrics": metrics,
+                        },
+                    )
+                    for row in batch_rows:
+                        for m in row.get("matches", []):
+                            new_links.append(
+                                {
+                                    "trace_id": row["trace_id"],
+                                    "axial_code_id": m["axial_code_id"],
+                                    "axial_slug": m["axial_slug"],
+                                    "source": "quail_if",
+                                    "run_id": run_id,
+                                    "confidence": m.get("confidence", 0.92),
+                                    "evidence_turn": m.get("evidence_turn", 0),
+                                    "evidence_quote": m.get("evidence_quote", ""),
+                                }
+                            )
         except asyncio.CancelledError:
             self.bus.publish(
                 store.slug,
@@ -614,6 +866,9 @@ class ErrorAnalysisLoop:
             raise
         finally:
             self._active_state.pop(store.slug, None)
+
+        if self.executor.is_cancelled(query_id):
+            raise asyncio.CancelledError()
 
         written = await store.set_trace_axial_codes(new_links, replace_all=True)
         run_row = {
@@ -707,9 +962,9 @@ class ErrorAnalysisLoop:
                     "right_trace_id": p["right"]["trace_id"],
                     "pair_text": (
                         f"[FAIL {p['left']['trace_id']} ({p['left'].get('model', '')})]\n"
-                        f"{(p['left'].get('behavior_text') or '')[:4000]}\n\n"
+                        f"{_render_trace_turns(p['left'], limit=4000)}\n\n"
                         f"[PASS {p['right']['trace_id']} ({p['right'].get('model', '')})]\n"
-                        f"{(p['right'].get('behavior_text') or '')[:4000]}"
+                        f"{_render_trace_turns(p['right'], limit=4000)}"
                     ),
                 }
                 for p in pairs

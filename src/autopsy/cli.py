@@ -11,7 +11,12 @@ import uvicorn
 from rich.console import Console
 from rich.table import Table
 
-from autopsy.config import get_settings
+from autopsy.config import (
+    LOCAL_APPLE_BACKENDS,
+    LOCAL_OMLX_DEFAULT_DEVICE,
+    LOCAL_OMLX_DEFAULT_MODEL,
+    get_settings,
+)
 from autopsy.demo_data import seed_demo_dataset
 from autopsy.importers import import_path_into_store
 from autopsy.server import create_app
@@ -21,30 +26,79 @@ app = typer.Typer(name="autopsy", help="Command-line tool and local web viewer f
 console = Console()
 
 
+def _apply_quail_cli_options(
+    cfg,
+    *,
+    storage: Optional[str],
+    quail_endpoint: Optional[str],
+    backend: Optional[str],
+    omlx_url: Optional[str],
+    model: Optional[str],
+    device: Optional[str],
+    splash_max_concurrent: Optional[int] = None,
+) -> None:
+    if storage:
+        cfg.storage_uri = storage
+        cfg.model_fields_set.add("storage_uri")
+    if quail_endpoint:
+        cfg.quail_endpoint = quail_endpoint
+        cfg.model_fields_set.add("quail_endpoint")
+    if omlx_url:
+        cfg.omlx_base_url = omlx_url
+        cfg.model_fields_set.add("omlx_base_url")
+    if splash_max_concurrent is not None:
+        cfg.splash_max_concurrent = splash_max_concurrent
+        cfg.model_fields_set.add("splash_max_concurrent")
+    if backend:
+        cfg.quail_backend = backend.strip()
+        cfg.model_fields_set.add("quail_backend")
+        if cfg.quail_backend != "quail" and not quail_endpoint:
+            cfg.quail_endpoint = None
+    is_local_apple = cfg.quail_backend in LOCAL_APPLE_BACKENDS
+    if model:
+        cfg.quail_model = model
+        cfg.model_fields_set.add("quail_model")
+    elif is_local_apple and cfg.quail_model == "qwen4-35b-a3b-fp8":
+        cfg.quail_model = LOCAL_OMLX_DEFAULT_MODEL
+    if device:
+        cfg.quail_device = device
+        cfg.model_fields_set.add("quail_device")
+    elif is_local_apple and cfg.quail_device == "h100-sxm":
+        cfg.quail_device = LOCAL_OMLX_DEFAULT_DEVICE
+
+
 @app.command()
 def serve(
     host: str = typer.Option("127.0.0.1", help="Bind host"),
     port: int = typer.Option(8420, help="Bind port"),
     storage: Optional[str] = typer.Option(None, help="LanceDB storage root (local path or s3://...)"),
-    quail_endpoint: Optional[str] = typer.Option(None, help="Remote/Modal quail-server gRPC endpoint"),
-    model: str = typer.Option("qwen4-35b-a3b-fp8", help="Quail model name"),
-    device: str = typer.Option("h100-sxm", help="Quail GPU device"),
+    quail_endpoint: Optional[str] = typer.Option(None, help="Remote/Modal quail-server gRPC or HTTP endpoint"),
+    backend: Optional[str] = typer.Option(None, help="Local Quail backend ('splash' direct native, 'omlx' local server, or 'quail' CUDA)"),
+    omlx_url: Optional[str] = typer.Option(None, help="Local oMLX server URL (default http://127.0.0.1:8000)"),
+    splash_max_concurrent: Optional[int] = typer.Option(None, min=1, max=8, help="Concurrent lanes for direct Splash native backend (1..8)"),
+    model: Optional[str] = typer.Option(None, help="Quail model name (default: qwen4-35b-oq6e-mtp for splash/omlx, qwen4-35b-a3b-fp8 for quail)"),
+    device: Optional[str] = typer.Option(None, help="Quail device spec (default: apple-m5-pro-64gb for splash/omlx, h100-sxm for quail)"),
 ) -> None:
     """Start the autopsy web UI and Datasette-style API server."""
     cfg = get_settings()
-    if storage:
-        cfg.storage_uri = storage
-    if quail_endpoint:
-        cfg.quail_endpoint = quail_endpoint
-    cfg.quail_model = model
-    cfg.quail_device = device
+    _apply_quail_cli_options(
+        cfg,
+        storage=storage,
+        quail_endpoint=quail_endpoint,
+        backend=backend,
+        omlx_url=omlx_url,
+        model=model,
+        device=device,
+        splash_max_concurrent=splash_max_concurrent,
+    )
 
     console.print(f"[bold red]autopsy[/bold red] serving on http://{host}:{port}")
     console.print(f"  LanceDB storage : {cfg.storage_uri}")
-    console.print(
-        f"  Quail execution : {cfg.quail_endpoint or 'local GPU auto-detect (set --quail-endpoint on CPU hosts)'} "
-        f"({cfg.quail_model})"
+    exec_label = (
+        cfg.quail_endpoint
+        or (f"local Quail ({cfg.quail_backend})" if cfg.quail_backend != "quail" else "local GPU auto-detect (set --backend splash, --backend omlx, or --quail-endpoint)")
     )
+    console.print(f"  Quail execution : {exec_label} ({cfg.quail_model} on {cfg.quail_device})")
 
     fastapi_app = create_app(cfg)
     uvicorn.run(fastapi_app, host=host, port=port, log_level="info")
@@ -88,18 +142,36 @@ def demo(
         None,
         help="Real Quail GPU endpoint: grpc://127.0.0.1:50051 (quail-server) or https://...modal.run (Modal H100)",
     ),
-    model: str = typer.Option("qwen4-35b-a3b-fp8", help="Quail model name"),
-    device: str = typer.Option("h100-sxm", help="Quail GPU device"),
+    backend: Optional[str] = typer.Option(
+        None,
+        help="Local Quail backend ('splash' direct native, 'omlx' local server, or 'quail' CUDA)",
+    ),
+    omlx_url: Optional[str] = typer.Option(
+        None,
+        help="Local oMLX server URL (default http://127.0.0.1:8000)",
+    ),
+    splash_max_concurrent: Optional[int] = typer.Option(
+        None,
+        min=1,
+        max=8,
+        help="Concurrent lanes for direct Splash native backend (1..8)",
+    ),
+    model: Optional[str] = typer.Option(None, help="Quail model name"),
+    device: Optional[str] = typer.Option(None, help="Quail device spec"),
     seed_only: bool = typer.Option(False, help="Import demo data and exit without starting server"),
 ) -> None:
     """Load real multi-domain customer-service agent trajectories (τ²-bench) and launch autopsy."""
     cfg = get_settings()
-    if storage:
-        cfg.storage_uri = storage
-    if quail_endpoint:
-        cfg.quail_endpoint = quail_endpoint
-    cfg.quail_model = model
-    cfg.quail_device = device
+    _apply_quail_cli_options(
+        cfg,
+        storage=storage,
+        quail_endpoint=quail_endpoint,
+        backend=backend,
+        omlx_url=omlx_url,
+        model=model,
+        device=device,
+        splash_max_concurrent=splash_max_concurrent,
+    )
     reg = StoreRegistry(cfg.storage_uri)
     ds = reg.create_dataset(dataset)
     src = source.strip().lower()
@@ -189,7 +261,17 @@ def demo(
             f"{res['imported_spans']} spans (skipped {res['skipped_duplicates']} duplicates)."
         )
     if not seed_only:
-        serve(host=host, port=port, storage=cfg.storage_uri, quail_endpoint=cfg.quail_endpoint, model=cfg.quail_model, device=cfg.quail_device)
+        serve(
+            host=host,
+            port=port,
+            storage=cfg.storage_uri,
+            quail_endpoint=cfg.quail_endpoint,
+            backend=cfg.quail_backend,
+            omlx_url=cfg.omlx_base_url,
+            splash_max_concurrent=cfg.splash_max_concurrent,
+            model=cfg.quail_model,
+            device=cfg.quail_device,
+        )
 
 
 @app.command("datasets")

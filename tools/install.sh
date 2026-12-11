@@ -30,22 +30,26 @@ if [ -n "$compile" ] || [ -z "$platform" ]; then
 fi
 
 QUAIL_DIR=".quail-main"
-QUAIL_REPO="${QUAIL_REPO_URL:-https://github.com/fsdatalab/quail.git}"
+QUAIL_REPO="${QUAIL_REPO_URL:-https://github.com/xdanny/quail-mlx.git}"
+QUAIL_BRANCH="${QUAIL_BRANCH:-main}"
 WHEELS_URL="${QUAIL_NATIVE_WHEELS_URL:-https://github.com/fsdatalab/quail/releases/download/native-wheels}"
 
 if [ -d "$QUAIL_DIR/.git" ]; then
-  git -C "$QUAIL_DIR" fetch --depth 15 origin main
-  git -C "$QUAIL_DIR" checkout -q origin/main
+  git -C "$QUAIL_DIR" remote set-url origin "$QUAIL_REPO"
+  git -C "$QUAIL_DIR" fetch --depth 15 origin "$QUAIL_BRANCH"
+  git -C "$QUAIL_DIR" checkout -q FETCH_HEAD
 else
-  git clone --depth 15 --branch main "$QUAIL_REPO" "$QUAIL_DIR"
+  git clone --depth 15 --branch "$QUAIL_BRANCH" "$QUAIL_REPO" "$QUAIL_DIR"
 fi
+
+TARGET_HEAD="$(git -C "$QUAIL_DIR" rev-parse HEAD)"
 
 WHEEL_TMP="$(mktemp)"
 trap 'rm -f "$WHEEL_TMP"' EXIT
 
 matched_commit=""
 matched_key=""
-for rev in $(git -C "$QUAIL_DIR" rev-list --max-count=10 origin/main); do
+for rev in $(git -C "$QUAIL_DIR" rev-list --max-count=10 "$TARGET_HEAD"); do
   git -C "$QUAIL_DIR" checkout -q "$rev"
   key="$(uv run --no-project python "$QUAIL_DIR/tools/native_key.py")"
   if curl -fsSL -o "$WHEEL_TMP" "$WHEELS_URL/quail_native-$key-$platform.whl" 2>/dev/null; then
@@ -62,7 +66,7 @@ if [ -n "$matched_commit" ]; then
   else
     # CPU machine: install autopsy + quail's client/planner deps without multi-GB vLLM/CUDA wheels
     uv venv --allow-existing --python 3.12 .venv
-    python3 - "$PWD" "$PWD/$QUAIL_DIR" <<'PY' | uv pip install --python .venv/bin/python -r -
+    .venv/bin/python - "$PWD" "$PWD/$QUAIL_DIR" <<'PY' | uv pip install --python .venv/bin/python -r -
 import sys, tomllib
 from pathlib import Path
 
@@ -103,6 +107,7 @@ PY
   exit 0
 fi
 
-git -C "$QUAIL_DIR" checkout -q origin/main
-echo "No prebuilt _quail_native wheel found on recent main commits ($platform); compiling via uv sync."
-exec uv sync --extra dev "$@"
+git -C "$QUAIL_DIR" checkout -q "$TARGET_HEAD"
+echo "No prebuilt _quail_native wheel found on recent $QUAIL_BRANCH commits ($platform); compiling from $QUAIL_DIR (${TARGET_HEAD:0:8})."
+uv sync --extra dev --no-install-package quail-engine "$@"
+exec uv pip install --python .venv/bin/python "$PWD/$QUAIL_DIR"

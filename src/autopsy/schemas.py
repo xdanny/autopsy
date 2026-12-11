@@ -312,7 +312,10 @@ class ReviewCodesRequest(BaseModel):
 
 
 class QuailConnectRequest(BaseModel):
-    endpoint: str = Field(min_length=1)
+    endpoint: str = ""
+    backend: str | None = None
+    omlx_base_url: str | None = None
+    splash_max_concurrent: int | None = Field(default=None, ge=1, le=8)
     token: str | None = None
     model: str | None = None
     device: str | None = None
