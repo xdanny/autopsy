@@ -91,6 +91,7 @@ export function DashboardView({
   const [selectedModel, setSelectedModel] = useState<string>("");
   const [loadingModels, setLoadingModels] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionResumable, setSessionResumable] = useState(true);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
@@ -152,6 +153,7 @@ export function DashboardView({
     abortRef.current = null;
     setSending(false);
     setSessionId(null);
+    setSessionResumable(true);
     setMessages([]);
     onDismissSqlProgress?.();
   };
@@ -344,6 +346,7 @@ export function DashboardView({
             sql?: string;
             status?: string;
             session_id?: string;
+            resumable?: boolean;
             error?: string;
             chart?: { title?: string; description?: string; sql?: string; mosaic_spec?: Record<string, unknown> };
           };
@@ -352,8 +355,14 @@ export function DashboardView({
           } catch {
             continue;
           }
-          if (ev.type === "session" && ev.session_id) {
-            setSessionId(ev.session_id);
+          if (ev.type === "session") {
+            if (ev.resumable === false) {
+              setSessionId(null);
+              setSessionResumable(false);
+            } else if (ev.session_id) {
+              setSessionId(ev.session_id);
+              setSessionResumable(true);
+            }
           } else if (ev.type === "status" && ev.status) {
             const st = ev.status;
             setMessages((prev) =>
@@ -419,7 +428,13 @@ export function DashboardView({
               ),
             );
           } else if (ev.type === "done") {
-            if (ev.session_id) setSessionId(ev.session_id);
+            if (ev.resumable === false) {
+              setSessionId(null);
+              setSessionResumable(false);
+            } else if (ev.session_id) {
+              setSessionId(ev.session_id);
+              setSessionResumable(true);
+            }
             setMessages((prev) =>
               prev.map((m) => (m.id === assistantId ? { ...m, streaming: false, status: undefined } : m)),
             );
@@ -610,6 +625,20 @@ export function DashboardView({
             Model list unavailable ({modelsError}) — using Default model.
           </div>
         )}
+        {(!sessionResumable || currentHarness?.capabilities.session_resume === false) &&
+          currentHarness?.available && (
+            <div
+              className="mono soft"
+              style={{
+                fontSize: 10.5,
+                padding: "4px 14px",
+                borderBottom: "1px solid var(--border)",
+                background: "var(--subtle)",
+              }}
+            >
+              {activeHarnessName} does not support ACP session resume — follow-up messages start a fresh session.
+            </div>
+          )}
 
         {activeHarnessAvailable === false ? (
           <div className="chat-feed">

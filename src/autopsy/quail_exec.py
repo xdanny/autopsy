@@ -224,18 +224,22 @@ class QuailFlightClient:
         self.endpoint = endpoint
         self._flight = flight.FlightClient(endpoint)
         tok = token if token is not None else os.environ.get("QUAIL_SERVER_TOKEN")
-        self._options = flight.FlightCallOptions(
-            headers=[] if not tok else [(b"authorization", f"Bearer {tok}".encode())]
-        )
+        self._headers = [] if not tok else [(b"authorization", f"Bearer {tok}".encode())]
+        self._options = flight.FlightCallOptions(headers=self._headers)
 
     def close(self) -> None:
         self._flight.close()
 
-    def _act(self, name: str, body: Any) -> bytes:
+    def _act(self, name: str, body: Any, *, timeout: float | None = None) -> bytes:
         import pyarrow.flight as flight
 
         text = body if isinstance(body, str) else json.dumps(body)
-        (answer,) = self._flight.do_action(flight.Action(name, text.encode()), self._options)
+        opts = (
+            flight.FlightCallOptions(headers=self._headers, timeout=timeout)
+            if timeout is not None
+            else self._options
+        )
+        (answer,) = self._flight.do_action(flight.Action(name, text.encode()), opts)
         return answer.body.to_pybytes()
 
     def upload_table(self, name: str, tbl: pa.Table, id_col: str | None = None) -> None:
@@ -267,7 +271,7 @@ class QuailFlightClient:
         return self._flight.do_get(ticket, self._options).to_reader()
 
     def cancel(self, query_id: str) -> None:
-        self._act("cancel", query_id)
+        self._act("cancel", query_id, timeout=10.0)
 
     def report(self, query_id: str) -> list[dict[str, Any]]:
         return json.loads(self._act("report", query_id)).get("regions", [])
@@ -373,6 +377,7 @@ class _FlightQueryHandle:
         self.client = client
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
+        self._submitted_id: str | None = None
         self._remote_id: str | None = None
         self._cancel_requested = False
         self._cancel_sent = False
@@ -380,6 +385,11 @@ class _FlightQueryHandle:
         self._closing = False
         self._closed = False
         self._in_flight_cancels = 0
+
+    def mark_submitting(self, query_id: str) -> None:
+        """Record the client-supplied query ID before submit() so lost replies can still cancel."""
+        with self._lock:
+            self._submitted_id = query_id
 
     def _run_cancel(self, rid: str) -> None:
         try:
@@ -443,9 +453,10 @@ class _FlightQueryHandle:
                 return
             self._closing = True
             self._cancel_requested = True
-            if self._remote_id is not None and not self._completed and not self._cancel_sent:
+            target_rid = self._remote_id or self._submitted_id
+            if target_rid is not None and not self._completed and not self._cancel_sent:
                 self._cancel_sent = True
-                rid_to_cancel = self._remote_id
+                rid_to_cancel = target_rid
             while self._in_flight_cancels > 0:
                 self._cond.wait()
         try:
@@ -839,6 +850,14 @@ class QuailExecutor:
                 backend=self.backend_mode,
             )
 
+    def mark_cancelled(self, query_id: str) -> None:
+        """Synchronously record local cancellation intent without blocking on network I/O."""
+        with self._cancel_lock:
+            self._cancel_flags.add(query_id)
+            flight_handle = self._active_flight_handles.get(query_id)
+        if flight_handle is not None:
+            flight_handle.mark_cancel_requested()
+
     def cancel(self, query_id: str) -> bool:
         flight_handle: _FlightQueryHandle | None = None
         send_modal = False
@@ -910,6 +929,9 @@ class QuailExecutor:
                 self._active_flight_handles[query_id] = handle
 
             cancel_event = threading.Event()
+            max_buffered_batches = 4
+            buf_cond = threading.Condition()
+            buffered_batches = 0
             out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
             ev_loop = asyncio.get_running_loop()
             completed = False
@@ -921,6 +943,7 @@ class QuailExecutor:
                     pass
 
             def _flight_worker() -> None:
+                nonlocal buffered_batches
                 try:
                     for name, tbl in tables.items():
                         if cancel_event.is_set() or self.is_cancelled(query_id):
@@ -930,6 +953,7 @@ class QuailExecutor:
 
                     if cancel_event.is_set() or self.is_cancelled(query_id):
                         return
+                    handle.mark_submitting(query_id)
                     status = client.submit(sql, query_id=query_id)
                     rid = status.get("id") or query_id
                     if not handle.register_remote_id(rid):
@@ -940,11 +964,22 @@ class QuailExecutor:
 
                     reader = client.stream_batches(rid)
                     while not cancel_event.is_set() and not self.is_cancelled(query_id):
+                        with buf_cond:
+                            while (
+                                buffered_batches >= max_buffered_batches
+                                and not cancel_event.is_set()
+                                and not self.is_cancelled(query_id)
+                            ):
+                                buf_cond.wait(timeout=0.05)
+                            if cancel_event.is_set() or self.is_cancelled(query_id):
+                                return
                         batch = _read_next_batch(reader)
                         if batch is _BATCH_END:
                             break
                         raw_rows = batch.to_pylist()
                         if raw_rows and not cancel_event.is_set() and not self.is_cancelled(query_id):
+                            with buf_cond:
+                                buffered_batches += 1
                             _push_flight("batch", raw_rows)
                     else:
                         return
@@ -972,8 +1007,14 @@ class QuailExecutor:
                 while True:
                     if self.is_cancelled(query_id):
                         cancel_event.set()
+                        with buf_cond:
+                            buf_cond.notify_all()
                         return
                     kind, payload = await out_queue.get()
+                    if kind == "batch":
+                        with buf_cond:
+                            buffered_batches = max(0, buffered_batches - 1)
+                            buf_cond.notify_all()
                     if kind == "done":
                         completed = True
                         break
@@ -981,6 +1022,8 @@ class QuailExecutor:
                         raise payload
                     if self.is_cancelled(query_id):
                         cancel_event.set()
+                        with buf_cond:
+                            buf_cond.notify_all()
                         return
                     if kind == "batch":
                         normalized = self._normalize_batch(payload, task_kind, ctx)
@@ -1005,6 +1048,8 @@ class QuailExecutor:
                         }
             finally:
                 cancel_event.set()
+                with buf_cond:
+                    buf_cond.notify_all()
                 if not completed:
                     handle.mark_cancel_requested()
                     threading.Thread(target=handle.request_cancel, daemon=True).start()

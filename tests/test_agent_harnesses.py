@@ -1005,8 +1005,15 @@ class Peer(acp.Agent):
         self.conn = conn
 
     async def initialize(self, protocol_version, client_capabilities, client_info, **kw):
-        record("initialize", version=protocol_version, capabilities=client_capabilities.model_dump(),
-               client=client_info.model_dump(), pid=os.getpid())
+        record(
+            "initialize",
+            version=protocol_version,
+            capabilities=client_capabilities.model_dump(),
+            client=client_info.model_dump(),
+            pid=os.getpid(),
+            argv=sys.argv[1:],
+            opencode_config=os.environ.get("OPENCODE_CONFIG_CONTENT"),
+        )
         return s.InitializeResponse(protocol_version=1, agent_capabilities=s.AgentCapabilities(load_session=mode != "no-load"))
 
     async def new_session(self, cwd, mcp_servers, **kw):
@@ -1046,6 +1053,10 @@ class Peer(acp.Agent):
                     await getattr(self.conn, method)(session_id=session_id, **params)
                 except acp.RequestError as exc:
                     record("unavailable", name=method, code=exc.code)
+        elif mode == "detached-exit":
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], start_new_session=True)
+            record("detached", pid=child.pid)
+            os._exit(3)
         elif mode == "hang":
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
             record("processes", leader=os.getpid(), child=child.pid, pgid=os.getpgid(child.pid))
@@ -1219,8 +1230,11 @@ async def test_acp_permissions(cfg, fake_acp, monkeypatch):
     opts = ["allow_always", "reject_always", "allow_once", "reject_once"]
     cases = [
         ({"name": "ea_run_sql", "title": "Run query", "raw_input": SQL}, opts, "allow_once"),
-        ({"title": "mcp__autopsy__ea_create_chart"}, ["allow_always"], "allow_always"),
-        ({"title": "autopsy_ea_run_sql"}, opts, "allow_once"),
+        ({"name": "mcp__autopsy__ea_create_chart"}, ["allow_always"], "allow_always"),
+        ({"field_meta": {"toolName": "autopsy_ea_run_sql"}}, opts, "allow_once"),
+        # Display titles without programmatic tool identity must be denied (fail-closed)
+        ({"title": "mcp__autopsy__ea_create_chart"}, ["allow_always"], "cancelled"),
+        ({"title": "autopsy_ea_run_sql"}, opts, "reject_once"),
         ({"title": "Run ea_run_sql"}, opts, "reject_once"),
         (
             {
@@ -1232,8 +1246,8 @@ async def test_acp_permissions(cfg, fake_acp, monkeypatch):
             opts,
             "reject_once",
         ),
-        ({"title": "ea_run_sql", "raw_input": {"command": "ignored"}}, opts, "reject_once"),
-        ({"title": "ea_run_sql", "raw_input": {"file_path": "/test"}}, opts, "reject_once"),
+        ({"name": "ea_run_sql", "raw_input": {"command": "ignored"}}, opts, "reject_once"),
+        ({"name": "ea_run_sql", "raw_input": {"file_path": "/test"}}, opts, "reject_once"),
         ({"name": "ea_run_sql", "kind": "edit"}, opts, "reject_once"),
         ({"name": "ea_delete_note"}, ["reject_always"], "reject_always"),
         ({"name": "ea_import_traces"}, ["allow_once"], "cancelled"),
@@ -1248,6 +1262,13 @@ async def test_acp_permissions(cfg, fake_acp, monkeypatch):
         expected for _, _, expected in cases
     ]
     assert [c["code"] for c in calls(log, "unavailable")] == [-32601] * 7
+    # OpenCode preset must launch in --pure mode with a deny-all-except-autopsy policy
+    (init,) = calls(log, "initialize")
+    assert init["argv"] == ["acp", "--pure"]
+    oc_policy = json.loads(init["opencode_config"])
+    assert oc_policy["permission"]["*"] == "deny"
+    assert oc_policy["permission"]["autopsy_ea_run_sql"] == "allow"
+    assert "autopsy_ea_delete_note" not in oc_policy["permission"]
 
 
 async def test_acp_update_stream(cfg, fake_acp, monkeypatch):
@@ -1417,3 +1438,32 @@ async def test_acp_disconnect_after_session_binding(cfg, fake_acp):
                 break
     assert calls(log, "cancel") == [{"method": "cancel", "sid": "sid"}]
     assert calls(log, "prompt") == []
+
+
+async def test_acp_leader_exit_with_detached_helper_does_not_hang(cfg, fake_acp, monkeypatch):
+    log = fake_acp()
+    monkeypatch.setenv("TEST_ACP_MODE", "detached-exit")
+    detached_pid = None
+    try:
+        async with asyncio.timeout(5):
+            events = [e async for e in AgentManager(cfg).chat_stream(Store(), message="crash")]
+        assert events[-1]["type"] == "error"
+        assert "exited before completing the turn (exit code 3)" in events[-1]["error"]
+        detached_pid = calls(log, "detached")[0]["pid"]
+    finally:
+        if detached_pid is not None:
+            try:
+                os.kill(detached_pid, 15)
+            except ProcessLookupError:
+                pass
+
+
+async def test_acp_non_resumable_capability_propagated(cfg, fake_acp, monkeypatch):
+    fake_acp()
+    monkeypatch.setenv("TEST_ACP_MODE", "no-load")
+    mgr = AgentManager(cfg)
+    events = [e async for e in mgr.chat_stream(Store(), message="one shot")]
+    session_ev = next(e for e in events if e["type"] == "session")
+    assert session_ev["resumable"] is False
+    assert events[-1]["type"] == "done" and events[-1]["resumable"] is False
+    assert mgr.get_harness("opencode").status().capabilities.session_resume is False

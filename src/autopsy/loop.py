@@ -337,19 +337,26 @@ class ErrorAnalysisLoop:
         if not running:
             active = self._active_state.pop(store.slug, None)
             if active and active.get("quail_query_id"):
-                self.executor.cancel(active["quail_query_id"])
-                return active["quail_query_id"]
+                qid = active["quail_query_id"]
+                if hasattr(self.executor, "mark_cancelled"):
+                    self.executor.mark_cancelled(qid)
+                await asyncio.to_thread(self.executor.cancel, qid)
+                return qid
             return None
         query_id, task = running
         active = self._active_state.get(store.slug) or {}
         live_id = active.get("quail_query_id") or query_id
-        self.executor.cancel(live_id)
-        if live_id != query_id:
-            self.executor.cancel(query_id)
-        if not task.done():
-            task.cancel()
         self._running_tasks.pop(store.slug, None)
         self._active_state.pop(store.slug, None)
+        if hasattr(self.executor, "mark_cancelled"):
+            self.executor.mark_cancelled(live_id)
+            if live_id != query_id:
+                self.executor.mark_cancelled(query_id)
+        if not task.done():
+            task.cancel()
+        await asyncio.to_thread(self.executor.cancel, live_id)
+        if live_id != query_id:
+            await asyncio.to_thread(self.executor.cancel, query_id)
         return query_id
 
     async def start_open_coding_run(

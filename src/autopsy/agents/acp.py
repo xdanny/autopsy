@@ -39,6 +39,11 @@ from autopsy.loop import ErrorAnalysisLoop
 from autopsy.store import DatasetStore
 
 
+def _opencode_permission_config() -> str:
+    rules = {"*": "deny", **{f"autopsy_{tool}": "allow" for tool in CHAT_ALLOWED_MCP_TOOLS}}
+    return json.dumps({"permission": rules})
+
+
 @dataclass(frozen=True)
 class AcpHarnessSpec:
     harness_id: str
@@ -48,11 +53,17 @@ class AcpHarnessSpec:
     include_skills_in_prompt: bool = True
     handshake_timeout_s: float = 15.0
     model_discovery_timeout_s: float = 20.0
+    launch_env: tuple[tuple[str, str], ...] = ()
 
 
 BUILTIN_ACP_SPECS: tuple[AcpHarnessSpec, ...] = (
     AcpHarnessSpec("pi-acp", "Pi (ACP)", ("pi-acp",)),
-    AcpHarnessSpec("opencode", "OpenCode (ACP)", ("opencode", "acp")),
+    AcpHarnessSpec(
+        "opencode",
+        "OpenCode (ACP)",
+        ("opencode", "acp", "--pure"),
+        launch_env=(("OPENCODE_CONFIG_CONTENT", _opencode_permission_config()),),
+    ),
     AcpHarnessSpec("gemini", "Gemini CLI (ACP)", ("gemini", "--acp")),
     AcpHarnessSpec("codex-acp", "Codex (ACP)", ("codex-acp",)),
     AcpHarnessSpec(
@@ -96,7 +107,17 @@ def parse_acp_harnesses_config(raw: str | None) -> list[AcpHarnessSpec]:
         name = item.get("display_name", key)
         if not isinstance(name, str) or not name.strip():
             raise ValueError(f"Invalid display name for ACP harness {key}.")
-        specs.append(AcpHarnessSpec(key, name, tuple(command)))
+        raw_env = item.get("env", {})
+        if not isinstance(raw_env, dict) or not all(
+            isinstance(k, str)
+            and k
+            and "\0" not in k
+            and isinstance(v, str)
+            and "\0" not in v
+            for k, v in raw_env.items()
+        ):
+            raise ValueError(f"Invalid env map for ACP harness {key}.")
+        specs.append(AcpHarnessSpec(key, name, tuple(command), launch_env=tuple(raw_env.items())))
     return specs
 
 
@@ -115,8 +136,27 @@ def _strip_autopsy_prefix(name: str) -> str:
     return name
 
 
-def _tool_name(call) -> str:
+def _display_tool_name(call) -> str:
     return _strip_autopsy_prefix(call.name if call.name is not None else (call.title or ""))
+
+
+def _permission_tool_name(call) -> str | None:
+    """Extract only programmatic tool identity for authorization; never trust display title."""
+    if isinstance(call.name, str) and call.name.strip():
+        return _strip_autopsy_prefix(call.name.strip())
+    meta = getattr(call, "field_meta", None)
+    if isinstance(meta, dict):
+        for candidate in (
+            meta.get("toolName"),
+            meta.get("tool_name"),
+            meta.get("claudeCode", {}).get("toolName")
+            if isinstance(meta.get("claudeCode"), dict)
+            else None,
+            meta.get("mcp", {}).get("toolName") if isinstance(meta.get("mcp"), dict) else None,
+        ):
+            if isinstance(candidate, str) and candidate.strip():
+                return _strip_autopsy_prefix(candidate.strip())
+    return None
 
 
 class _Client(acp.Client):
@@ -131,11 +171,12 @@ class _Client(acp.Client):
 
     async def request_permission(self, options, session_id, tool_call, **kwargs):
         args = tool_call.raw_input
+        prog_name = _permission_tool_name(tool_call)
         allowed = (
             self.accept_updates
             and session_id == self.session_id
             and tool_call.kind not in {"edit", "delete", "move"}
-            and _tool_name(tool_call) in CHAT_ALLOWED_MCP_TOOLS
+            and prog_name in CHAT_ALLOWED_MCP_TOOLS
             and (args is None or isinstance(args, dict))
             and not {
                 "command",
@@ -283,7 +324,7 @@ class _Events:
         elif isinstance(update, (schema.ToolCallStart, schema.ToolCallProgress)):
             self.paragraph = True
             call_id = update.tool_call_id
-            name = self.tools.get(call_id) or _tool_name(update) or "tool"
+            name = self.tools.get(call_id) or _display_tool_name(update) or "tool"
             identity = {"name": name, "call_id": call_id}
             if call_id not in self.tools:
                 self.tools[call_id] = name
@@ -309,6 +350,34 @@ class _Events:
                     yield {"type": "chart", "chart": chart, "call_id": call_id}
 
 
+async def _wait_for_leader_exit(proc: asyncio.subprocess.Process) -> int:
+    """Resolve once the leader exits, even if a detached helper still holds inherited pipes."""
+    while proc.returncode is None:
+        await asyncio.sleep(0.05)
+    return proc.returncode
+
+
+async def _await_or_exit(coro, proc: asyncio.subprocess.Process, label: str):
+    """Await an ACP RPC while ensuring leader process exit wakes it even if helpers hold stdout."""
+    req_task = asyncio.create_task(coro)
+    exit_task = asyncio.create_task(_wait_for_leader_exit(proc))
+    try:
+        done, _ = await asyncio.wait(
+            {req_task, exit_task}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if req_task in done:
+            return req_task.result()
+        with suppress(TimeoutError):
+            return await asyncio.wait_for(asyncio.shield(req_task), timeout=0.05)
+        req_task.cancel()
+        await asyncio.gather(req_task, return_exceptions=True)
+        raise RuntimeError(f"{label} exited unexpectedly (exit code {proc.returncode}).")
+    finally:
+        if not exit_task.done():
+            exit_task.cancel()
+        await asyncio.gather(exit_task, return_exceptions=True)
+
+
 class AcpAgentHarness(BaseAgentHarness):
     def __init__(
         self, settings: Settings, loop: ErrorAnalysisLoop | None = None, *, spec: AcpHarnessSpec
@@ -320,6 +389,7 @@ class AcpAgentHarness(BaseAgentHarness):
         self.binary_name = spec.command[0]
         self._model_lock = asyncio.Lock()
         self._model_cache: tuple[float, list[HarnessModel]] | None = None
+        self._negotiated_resume: bool | None = None
 
     def _command(self):
         for command in (self.spec.command, *self.spec.fallback_commands):
@@ -337,7 +407,12 @@ class AcpAgentHarness(BaseAgentHarness):
             path,
             bool(path),
             None if path else f"No ACP executable found on PATH ({names}).",
-            HarnessCapabilities(skills=self.spec.include_skills_in_prompt),
+            HarnessCapabilities(
+                session_resume=self._negotiated_resume
+                if self._negotiated_resume is not None
+                else True,
+                skills=self.spec.include_skills_in_prompt,
+            ),
         )
 
     @asynccontextmanager
@@ -345,11 +420,14 @@ class AcpAgentHarness(BaseAgentHarness):
         command, path = self._command()
         if path is None:
             raise RuntimeError(self.status().reason)
+        env = os.environ.copy()
+        if self.spec.launch_env:
+            env.update(self.spec.launch_env)
         proc = await asyncio.create_subprocess_exec(
             path,
             *command[1:],
             cwd=cwd,
-            env=os.environ.copy(),
+            env=env,
             start_new_session=True,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -365,7 +443,7 @@ class AcpAgentHarness(BaseAgentHarness):
         try:
             try:
                 conn = acp.connect_to_agent(client, proc.stdin, reader)
-                yield conn, reader
+                yield conn, reader, proc
             except (GeneratorExit, asyncio.CancelledError):
                 if conn is not None and client.session_id is not None:
                     cancelled_session = True
@@ -395,32 +473,44 @@ class AcpAgentHarness(BaseAgentHarness):
             )
             raise RuntimeError(f"{detail}\n{tail}" if tail else detail) from exc
 
-    async def _session(self, conn, reader, cwd, servers, sid, timeout):
+    async def _session(self, conn, reader, proc, cwd, servers, sid, timeout):
         try:
             async with asyncio.timeout(timeout):
-                init = await conn.initialize(
-                    protocol_version=acp.PROTOCOL_VERSION,
-                    client_capabilities=schema.ClientCapabilities(),
-                    client_info=schema.Implementation(name="autopsy", version="0.1.0"),
+                init = await _await_or_exit(
+                    conn.initialize(
+                        protocol_version=acp.PROTOCOL_VERSION,
+                        client_capabilities=schema.ClientCapabilities(),
+                        client_info=schema.Implementation(name="autopsy", version="0.1.0"),
+                    ),
+                    proc,
+                    self.display_name,
                 )
                 if init.protocol_version != acp.PROTOCOL_VERSION:
                     raise RuntimeError(f"Unsupported ACP protocol version {init.protocol_version}.")
+                can_resume = bool(getattr(init.agent_capabilities, "load_session", False))
+                self._negotiated_resume = can_resume
                 if sid is None:
-                    session = await conn.new_session(cwd=str(cwd), mcp_servers=servers)
+                    session = await _await_or_exit(
+                        conn.new_session(cwd=str(cwd), mcp_servers=servers),
+                        proc,
+                        self.display_name,
+                    )
                 else:
-                    if not getattr(init.agent_capabilities, "load_session", False):
+                    if not can_resume:
                         raise RuntimeError(
                             f"{self.display_name} does not support loading sessions."
                         )
-                    session = await conn.load_session(
-                        cwd=str(cwd), mcp_servers=servers, session_id=sid
+                    session = await _await_or_exit(
+                        conn.load_session(cwd=str(cwd), mcp_servers=servers, session_id=sid),
+                        proc,
+                        self.display_name,
                     )
         except TimeoutError as exc:
             raise RuntimeError(
                 f"{self.display_name} ACP startup timed out after {timeout:g}s."
             ) from exc
         reader.check_frames = False
-        return session
+        return session, can_resume
 
     async def list_models(self) -> tuple[list[HarnessModel], str | None]:
         async with self._model_lock:
@@ -429,9 +519,9 @@ class AcpAgentHarness(BaseAgentHarness):
             try:
                 cwd = storage_state_root(self.settings) / "_agent_state" / "_probe"
                 cwd.mkdir(mode=0o700, parents=True, exist_ok=True)
-                async with self._connection(cwd, _Client()) as (conn, reader):
-                    session = await self._session(
-                        conn, reader, cwd, [], None, self.spec.model_discovery_timeout_s
+                async with self._connection(cwd, _Client()) as (conn, reader, proc):
+                    session, _ = await self._session(
+                        conn, reader, proc, cwd, [], None, self.spec.model_discovery_timeout_s
                     )
                     model, thinking = _select_options(session)
                     levels = tuple(choice.value for _, choice in _choices(thinking))
@@ -472,13 +562,19 @@ class AcpAgentHarness(BaseAgentHarness):
                 env=[schema.EnvVariable(name=k, value=v) for k, v in env.items()],
             )
             client = _Client()
-            async with self._connection(cwd, client) as (conn, reader):
-                session = await self._session(
-                    conn, reader, cwd, [server], request.session_id, self.spec.handshake_timeout_s
+            async with self._connection(cwd, client) as (conn, reader, proc):
+                session, can_resume = await self._session(
+                    conn,
+                    reader,
+                    proc,
+                    cwd,
+                    [server],
+                    request.session_id,
+                    self.spec.handshake_timeout_s,
                 )
                 sid = request.session_id if request.session_id is not None else session.session_id
                 client.session_id = sid
-                yield {"type": "session", "session_id": sid}
+                yield {"type": "session", "session_id": sid, "resumable": can_resume}
                 model, thinking = _select_options(session)
                 if request.model:
                     value = request.model
@@ -486,14 +582,22 @@ class AcpAgentHarness(BaseAgentHarness):
                     qualified = f"{request.provider}/{value}"
                     if value not in values and request.provider and qualified in values:
                         value = qualified
-                    result = await conn.set_config_option(
-                        config_id=model.id if model else "model", session_id=sid, value=value
+                    result = await _await_or_exit(
+                        conn.set_config_option(
+                            config_id=model.id if model else "model", session_id=sid, value=value
+                        ),
+                        proc,
+                        self.display_name,
                     )
                     if result.config_options:
                         _, thinking = _select_options(result)
                 if request.thinking and thinking:
-                    await conn.set_config_option(
-                        config_id=thinking.id, session_id=sid, value=request.thinking
+                    await _await_or_exit(
+                        conn.set_config_option(
+                            config_id=thinking.id, session_id=sid, value=request.thinking
+                        ),
+                        proc,
+                        self.display_name,
                     )
                 text = chat_prompt(store, request)
                 if self.spec.include_skills_in_prompt and request.include_context:
@@ -506,19 +610,35 @@ class AcpAgentHarness(BaseAgentHarness):
                 )
                 # The SDK awaits in-flight session_update handlers before prompt() returns.
                 task.add_done_callback(lambda _: client.queue.put_nowait(None))
+                leader_exited: list[int | None] = []
+
+                async def _watch_leader() -> None:
+                    rc = await _wait_for_leader_exit(proc)
+                    if not task.done():
+                        await asyncio.sleep(0.05)
+                        if not task.done():
+                            leader_exited.append(rc)
+                            task.cancel()
+
+                leader_task = asyncio.create_task(_watch_leader())
                 events = _Events()
                 try:
                     while (update := await client.queue.get()) is not None:
                         for event in events.events(update):
                             yield event
+                    if leader_exited:
+                        raise RuntimeError(
+                            f"{self.display_name} exited before completing the turn (exit code {leader_exited[0]})."
+                        )
                     response = await task
                 finally:
                     with CancelScope(shield=True):
                         client.accept_updates = False
+                        leader_task.cancel()
                         task.cancel()
-                        await asyncio.gather(task, return_exceptions=True)
+                        await asyncio.gather(leader_task, task, return_exceptions=True)
             if response.stop_reason in {"end_turn", "max_tokens", "max_turn_requests"}:
-                yield {"type": "done", "session_id": sid}
+                yield {"type": "done", "session_id": sid, "resumable": can_resume}
             else:
                 yield {
                     "type": "error",

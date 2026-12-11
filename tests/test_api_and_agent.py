@@ -574,3 +574,156 @@ def test_flight_cancel_during_submit_close_race_and_idempotency(
         assert not t.is_alive()
 
     assert race_events == ["cancel:start:remote-q2", "cancel:end:remote-q2", "close"]
+
+
+def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Regression tests for:
+    1. ErrorAnalysisLoop.cancel_active_run() never stalls the asyncio event loop during a slow Flight cancel RPC.
+    2. A lost submit() reply after the server accepted query_id still issues best-effort cancel before close.
+    3. Flight streaming bounds producer read-ahead when the consumer pauses, and wakes promptly on cancel.
+    """
+    import asyncio
+    import threading
+    import time
+
+    import pyarrow as pa
+
+    from autopsy import quail_exec
+    from autopsy.loop import ErrorAnalysisLoop, EventBus
+    from autopsy.quail_exec import QuailExecutor, _FlightQueryHandle
+    from autopsy.store import StoreRegistry
+
+    # ── 1. cancel_active_run() does not block the event loop ──
+    cfg = Settings(storage_uri=str(tmp_path), quail_endpoint="grpc://127.0.0.1:50051")
+    executor = QuailExecutor(cfg)
+    cancel_calls: list[str] = []
+
+    class _SlowCancelClient:
+        def cancel(self, rid: str) -> None:
+            time.sleep(0.18)
+            cancel_calls.append(rid)
+
+        def close(self) -> None:
+            pass
+
+    handle = _FlightQueryHandle(_SlowCancelClient())  # type: ignore[arg-type]
+    assert handle.register_remote_id("slow-remote-id") is True
+    executor._active_flight_handles["live-q"] = handle
+
+    store = StoreRegistry(str(tmp_path)).create_dataset("cancel-loop-ds")
+    loop_mgr = ErrorAnalysisLoop(cfg, executor, EventBus())
+
+    async def _exercise_nonblocking_cancel() -> None:
+        loop_mgr._active_state[store.slug] = {"quail_query_id": "live-q"}
+        loop_mgr._running_tasks[store.slug] = ("live-q", asyncio.create_task(asyncio.sleep(30)))
+        t0 = time.monotonic()
+        timer_elapsed: list[float] = []
+
+        async def _timer() -> None:
+            await asyncio.sleep(0.01)
+            timer_elapsed.append(time.monotonic() - t0)
+
+        t_timer = asyncio.create_task(_timer())
+        t_cancel = asyncio.create_task(loop_mgr.cancel_active_run(store))
+        await t_timer
+        assert timer_elapsed[0] < 0.1, f"Event loop stalled during cancel: {timer_elapsed[0]:.3f}s"
+        await t_cancel
+        assert cancel_calls == ["slow-remote-id"]
+
+    asyncio.run(_exercise_nonblocking_cancel())
+
+    # ── 2. Lost submit() reply still cancels the client-supplied query_id before close() ──
+    lost_events: list[str] = []
+    lost_closed = threading.Event()
+
+    class _LostReplyClient:
+        def __init__(self, endpoint: str, token: str | None = None) -> None:
+            self.closed = False
+
+        def upload_table(self, name: str, table: pa.Table, id_col: str | None = None) -> None:
+            pass
+
+        def submit(self, sql: str, query_id: str | None = None) -> dict[str, str]:
+            lost_events.append(f"accepted:{query_id}")
+            raise ConnectionError("reply lost after server accepted query")
+
+        def cancel(self, remote_id: str) -> None:
+            assert not self.closed
+            lost_events.append(f"cancel:{remote_id}")
+
+        def close(self) -> None:
+            self.closed = True
+            lost_events.append("close")
+            lost_closed.set()
+
+    monkeypatch.setattr(quail_exec, "QuailFlightClient", _LostReplyClient)
+    exec_lost = QuailExecutor(cfg)
+
+    async def _run_lost_reply() -> None:
+        stream = exec_lost.execute_stream(
+            query_id="q-lost",
+            sql="SELECT 1",
+            tables={"traces": pa.table({"trace_id": ["t1"]})},
+        )
+        try:
+            await stream.__anext__()
+            raise AssertionError("Expected ConnectionError from lost submit reply")
+        except ConnectionError:
+            pass
+        assert await asyncio.to_thread(lost_closed.wait, 5.0)
+
+    asyncio.run(_run_lost_reply())
+    assert lost_events == ["accepted:q-lost", "cancel:q-lost", "close"]
+
+    # ── 3. Bounded backpressure on Flight streaming + instant wakeup on cancel ──
+    batches_read = 0
+    bp_closed = threading.Event()
+
+    class _ManyBatchReader:
+        def read_next_batch(self):
+            nonlocal batches_read
+            if batches_read >= 64:
+                raise StopIteration
+            batches_read += 1
+            return pa.RecordBatch.from_pydict({"trace_id": [f"t{batches_read}"]})
+
+    class _BackpressureClient:
+        def __init__(self, endpoint: str, token: str | None = None) -> None:
+            self.cancelled: list[str] = []
+
+        def upload_table(self, name: str, table: pa.Table, id_col: str | None = None) -> None:
+            pass
+
+        def submit(self, sql: str, query_id: str | None = None) -> dict[str, str]:
+            return {"id": "bp-remote"}
+
+        def stream_batches(self, remote_id: str):
+            return _ManyBatchReader()
+
+        def cancel(self, remote_id: str) -> None:
+            self.cancelled.append(remote_id)
+
+        def close(self) -> None:
+            bp_closed.set()
+
+    monkeypatch.setattr(quail_exec, "QuailFlightClient", _BackpressureClient)
+    exec_bp = QuailExecutor(cfg)
+
+    async def _run_backpressure() -> None:
+        stream = exec_bp.execute_stream(
+            query_id="q-bp",
+            sql="SELECT 1",
+            tables={"traces": pa.table({"trace_id": ["t1"]})},
+        )
+        first_rows, _ = await stream.__anext__()
+        assert len(first_rows) == 1
+        # Pause consumer briefly; producer must stop at bounded buffer rather than reading all 64 batches
+        await asyncio.sleep(0.1)
+        assert batches_read <= 6, f"Producer ignored backpressure: read {batches_read}/64 batches"
+        await stream.aclose()
+        assert await asyncio.to_thread(bp_closed.wait, 5.0)
+        assert batches_read < 64
+
+    asyncio.run(_run_backpressure())
