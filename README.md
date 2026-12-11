@@ -8,7 +8,7 @@
 
 Requires an Apple Silicon Mac with enough unified memory for your model (examples below use `apple-m5-pro-64gb` with a 64 GB Mac and Qwen4-35B oQ6e; adjust `QUAIL_SPLASH_MAX_MEMORY` or use a smaller 4-bit checkpoint on smaller Macs), Python 3.12, [`uv`](https://docs.astral.sh/uv/), Node.js 18+, and Splash 1.8.0 (or oMLX).
 
-1. Place your local MLX checkpoint of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) at `~/.omlx/models/qwen4-35b-oq6e-mtp` (Splash 1.8.0 auto-resolves its native [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) draft or reads it from `~/.omlx/drafts/qwen4-35b-dflash2`).
+1. Download the tested MLX checkpoint [`mlx-community/Qwen4-35B-A3B-oQ6e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp) (quantized from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)), its `tokenizer-compat/*` files, and Splash 1.8.0's native draft [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) into `~/.omlx/` (exact `hf download` commands are in [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md); review and enable **Trust Remote Code** if loading in oMLX).
 2. Install, build the viewer, and launch on `tau2-bench`:
 
 ```bash
@@ -25,10 +25,9 @@ cd web && npm install && npm run build && cd ..
 
 This loads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) and opens `http://127.0.0.1:8420`.
 
-To reuse an already-running **oMLX** server instead of direct Splash:
+To reuse an already-running **oMLX** server instead of direct Splash, run `omlx serve --base-path ~/.omlx --headless` in a separate terminal (if not already running), then start Autopsy:
 
 ```bash
-omlx serve --base-path ~/.omlx --headless
 .venv/bin/autopsy serve --backend omlx --omlx-url http://127.0.0.1:8000 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
 
