@@ -1,24 +1,39 @@
-# autopsy
+# autopsy-mlx
 
-`autopsy` is an interactive tool to help you find failure patterns in LLM agent traces. You read failed traces and write notes on individual turns in the UI. `autopsy` turns your notes into [Quail](https://github.com/fsdatalab/quail) queries over traces stored in [LanceDB](https://lancedb.com). Quail labels every remaining trace with open codes (i.e., short labels for single failures). `autopsy` groups open codes into axial codes (named failure categories). You can also chat with your Claude Code agent in `autopsy` to create interactive [Mosaic](https://idl.uw.edu/mosaic/) charts.
+`autopsy-mlx` finds failure patterns in LLM agent traces locally on Apple Silicon Macs using MLX open models (`Qwen/Qwen4-35B-A3B`) through [`quail-mlx`](https://github.com/xdanny/quail-mlx) (Splash 1.8.0 native or oMLX) and [LanceDB](https://lancedb.com) — at `$0` cloud GPU cost.
 
-![Traces table with turn sparklines, open codes, and axial code filters](assets/traces.png)
+![Live terminal demo running Quail + Autopsy on local Qwen4 MLX via Splash 1.8.0](assets/demo-splash-mlx.gif)
 
-## Quickstart
+## Quickstart (Apple Silicon Mac · MLX)
 
-You need Python 3.12+, [`uv`](https://docs.astral.sh/uv/), and Node.js 18+. Clone the repository, install dependencies, build the web viewer, and run the demo:
+Requires an Apple Silicon Mac with enough unified memory for your model (examples below use `apple-m5-pro-64gb` with a 64 GB Mac and Qwen4-35B oQ6e; adjust `QUAIL_SPLASH_MAX_MEMORY` or use a smaller 4-bit checkpoint on smaller Macs), Python 3.12, [`uv`](https://docs.astral.sh/uv/), Node.js 18+, and Splash 1.8.0 (or oMLX).
+
+1. Download the tested MLX checkpoint [`mlx-community/Qwen4-35B-A3B-oQ6e-mtp`](https://huggingface.co/mlx-community/Qwen4-35B-A3B-oQ6e-mtp) (quantized from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B)), its `tokenizer-compat/*` files, and Splash 1.8.0's native draft [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) into `~/.omlx/` (exact `hf download` commands are in [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md); review and enable **Trust Remote Code** if loading in oMLX).
+2. Install, build the viewer, and launch on `tau2-bench`:
 
 ```bash
-git clone https://github.com/ai-evals-course/autopsy.git
-cd autopsy
+git clone https://github.com/xdanny/autopsy-mlx.git
+cd autopsy-mlx
 ./tools/install.sh
 cd web && npm install && npm run build && cd ..
-uv run --no-sync autopsy demo
+
+# Stop/unload oMLX first if your Mac can hold only one resident Qwen4 instance
+.venv/bin/autopsy demo --dataset tau2bench --source tau2bench \
+  --backend splash --splash-max-concurrent 4 \
+  --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
 ```
 
-`autopsy demo` downloads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) (278 Airline, Retail, and Telecom tasks across GPT-5, Claude 4.5 Sonnet, and Gemini 2.5 Pro). Pass `--source dtap`, `--source resolvebench`, or `--source wildclawbench` to load a different public benchmark. The demo opens the web viewer at `http://127.0.0.1:8420`.
+This loads 834 paired traces from [`AgentSuite/tau2-bench-trajectories`](https://huggingface.co/datasets/AgentSuite/tau2-bench-trajectories) and opens `http://127.0.0.1:8420`.
 
-`tools/install.sh` installs a prebuilt Rust wheel for Quail. Run `./tools/install.sh --compile` to build Quail from source.
+To reuse an already-running **oMLX** server instead of direct Splash, run `omlx serve --base-path ~/.omlx --headless` in a separate terminal (if not already running), then start Autopsy:
+
+```bash
+.venv/bin/autopsy serve --backend omlx --omlx-url http://127.0.0.1:8000 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+```
+
+See [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md) for KV/activation/cached-state precision settings (`nvfp4` vs `bf16` + `exact`), custom checkpoints, and 24-window `tau2-bench` benchmarks.
+
+![Traces table with turn sparklines, open codes, and axial code filters](assets/traces.png)
 
 ## Workflow
 
@@ -47,13 +62,27 @@ uv run --no-sync autopsy import ~/.claude/projects/my-project/ --dataset my-trac
 uv run --no-sync autopsy serve
 ```
 
-## Connect a Quail GPU
+## Connect a Quail Engine
 
-Trace browsing, notes, SQL queries, and charts run locally on CPU. Quail AI-SQL queries (`AI.MAP`, `AI.CLASSIFY`, and `AI.IF`) require a CUDA GPU (H100, B200, RTX PRO 6000, or L40S). `autopsy` detects a local GPU automatically or connects to a remote GPU worker through `--quail-endpoint`.
+Trace browsing, notes, standard SQL queries, and charts run locally on CPU. Quail AI-SQL (`AI.IF`, `AI.CLASSIFY`, `AI.EXTRACT`, `AI.MAP`) runs either **locally on Apple Silicon MLX** (recommended on Mac) or on a remote CUDA GPU.
 
-### Modal H100 Worker
+### Local Apple Silicon MLX (Splash Native or oMLX)
 
-Click **Connect Quail GPU** in the web viewer to deploy `modal_worker/app.py` on a Modal H100 (`qwen4-35b-a3b-fp8`). The GPU worker scales to zero (shuts down) after 15 minutes of idle time. Deploy the GPU worker from the command line instead:
+Open **Connect Quail GPU** in the web viewer to switch between **Direct Splash Native** (`1–8` lanes) and **Local oMLX HTTP**, or start from the CLI:
+
+```bash
+.venv/bin/autopsy serve --backend splash --splash-max-concurrent 4 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+
+# Tighter cold-vs-warm logit consistency on Qwen4 (bf16 KV + exact fp32 cached GDN states):
+QUAIL_SPLASH_KV_FORMAT=bf16 QUAIL_SPLASH_CACHED_STATES=exact \
+  .venv/bin/autopsy serve --backend splash --splash-max-concurrent 4 --model qwen4-35b-oq6e-mtp --device apple-m5-pro-64gb
+```
+
+Details on base models, KV precision (`nvfp4` is Qwen4-35B-A3B-only), and benchmarks: [docs/apple-silicon-mlx.md](docs/apple-silicon-mlx.md).
+
+### Remote CUDA GPU (Modal H100 or Self-Hosted `quail-server`)
+
+Click **Connect Quail GPU** in the web viewer to deploy `modal_worker/app.py` on a Modal H100 (`qwen4-35b-a3b-fp8`), or deploy from the CLI:
 
 ```bash
 modal deploy modal_worker/app.py
