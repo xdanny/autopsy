@@ -155,7 +155,7 @@ class AgentManager:
 
     @staticmethod
     def _verify_legacy_claude_dataset(session_id: str, dataset: str) -> None:
-        """Fail-closed check: legacy Claude adoption requires a transcript proving dataset ownership."""
+        """Fail-closed check: legacy Claude adoption requires user-message markers proving single-dataset ownership."""
         claude_projects = Path.home() / ".claude" / "projects"
         if not claude_projects.is_dir():
             raise AgentHarnessError(
@@ -163,20 +163,49 @@ class AgentManager:
             )
         needle = f"{session_id}.jsonl"
         marker = re.compile(r"\[autopsy context:\s*dataset='([^']+)'")
-        matched_dataset: str | None = None
-        for transcript in claude_projects.rglob(needle):
+        transcripts = list(claude_projects.rglob(needle))
+        if not transcripts:
+            raise AgentHarnessError(
+                "Unknown or unverified legacy session for this dataset.", status_code=409
+            )
+        found_datasets: set[str] = set()
+        for transcript in transcripts:
             try:
                 with transcript.open("r", encoding="utf-8", errors="replace") as fh:
-                    for line in fh:
-                        found = marker.search(line)
-                        if found:
-                            matched_dataset = found.group(1)
-                            break
-            except OSError:
-                continue
-            if matched_dataset is not None:
-                break
-        if matched_dataset != dataset:
+                    for raw_line in fh:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            raise AgentHarnessError(
+                                "Unknown or unverified legacy session for this dataset.",
+                                status_code=409,
+                            )
+                        if not isinstance(entry, dict) or entry.get("type") != "user":
+                            continue
+                        msg = entry.get("message")
+                        if not isinstance(msg, dict) or msg.get("role") != "user":
+                            continue
+                        content = msg.get("content")
+                        texts: list[str] = []
+                        if isinstance(content, str):
+                            texts.append(content)
+                        elif isinstance(content, list):
+                            for blk in content:
+                                if isinstance(blk, dict) and blk.get("type") == "text":
+                                    txt = blk.get("text")
+                                    if isinstance(txt, str):
+                                        texts.append(txt)
+                        for txt in texts:
+                            for m in marker.finditer(txt):
+                                found_datasets.add(m.group(1))
+            except OSError as exc:
+                raise AgentHarnessError(
+                    "Unknown or unverified legacy session for this dataset.", status_code=409
+                ) from exc
+        if found_datasets != {dataset}:
             raise AgentHarnessError(
                 "Unknown or unverified legacy session for this dataset.", status_code=409
             )

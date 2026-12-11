@@ -378,8 +378,9 @@ class QuailExecutor:
 
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._active_flight_clients: dict[str, QuailFlightClient] = {}
+        self._active_flight_clients: dict[str, tuple[QuailFlightClient, str, threading.Lock]] = {}
         self._cancel_flags: set[str] = set()
+        self._remote_cancelled: set[str] = set()
         self._cancel_lock = threading.Lock()
         self._worker_lock = threading.Lock()
         self._active_local_conn: tuple[Any, ...] | None = None
@@ -742,18 +743,28 @@ class QuailExecutor:
             )
 
     def cancel(self, query_id: str) -> bool:
+        flight_target: tuple[QuailFlightClient, str, threading.Lock] | None = None
+        send_modal = False
         with self._cancel_lock:
-            if query_id in self._cancel_flags:
-                return True
             self._cancel_flags.add(query_id)
-        if self.backend_mode == "quail-flight":
-            client = self._active_flight_clients.get(query_id)
-            if client is not None:
+            if self.backend_mode == "quail-flight":
+                entry = self._active_flight_clients.get(query_id)
+                if entry is not None and query_id not in self._remote_cancelled:
+                    self._remote_cancelled.add(query_id)
+                    flight_target = entry
+            elif self.backend_mode == "quail-modal-http":
+                if query_id not in self._remote_cancelled:
+                    self._remote_cancelled.add(query_id)
+                    send_modal = True
+
+        if flight_target is not None:
+            client, remote_id, client_lock = flight_target
+            with client_lock:
                 try:
-                    client.cancel(query_id)
+                    client.cancel(remote_id)
                 except Exception:
                     pass
-        elif self.backend_mode == "quail-modal-http":
+        elif send_modal:
             ep = (self.settings.quail_endpoint or "").rstrip("/")
             try:
                 httpx.post(f"{ep}/v1/cancel/{query_id}", headers=self._http_headers(), timeout=10)
@@ -796,25 +807,52 @@ class QuailExecutor:
         self.require_available()
         with self._cancel_lock:
             self._cancel_flags.discard(query_id)
+            self._remote_cancelled.discard(query_id)
         t0 = time.monotonic()
         ctx = context or {}
 
         # ── Mode 1: Real Quail Server over Arrow Flight gRPC (self-hosted GPU box) ──
         if self.backend_mode == "quail-flight":
             client = QuailFlightClient(self.settings.quail_endpoint or "", token=self._token())
-            self._active_flight_clients[query_id] = client
+            client_lock = threading.Lock()
+            remote_id: str | None = None
+            completed = False
+            flight_aborted = threading.Event()
+
+            def _submit_and_register() -> str | None:
+                nonlocal remote_id
+                status = client.submit(sql, query_id=query_id)
+                rid = status.get("id") or query_id
+                with self._cancel_lock:
+                    remote_id = rid
+                    if flight_aborted.is_set() or query_id in self._cancel_flags:
+                        if query_id not in self._remote_cancelled:
+                            self._remote_cancelled.add(query_id)
+                            with client_lock:
+                                try:
+                                    client.cancel(rid)
+                                except Exception:
+                                    pass
+                        return None
+                    self._active_flight_clients[query_id] = (client, rid, client_lock)
+                return rid
+
             try:
                 for name, tbl in tables.items():
+                    if self.is_cancelled(query_id):
+                        return
                     id_col = _table_id_col(tbl)
                     await asyncio.to_thread(client.upload_table, name, tbl, id_col)
 
-                status = await asyncio.to_thread(client.submit, sql, query_id=query_id)
-                remote_id = status.get("id") or query_id
-                reader = await asyncio.to_thread(client.stream_batches, remote_id)
+                if self.is_cancelled(query_id):
+                    return
+                rid = await asyncio.to_thread(_submit_and_register)
+                if rid is None:
+                    return
+                reader = await asyncio.to_thread(client.stream_batches, rid)
 
                 while True:
-                    if query_id in self._cancel_flags:
-                        await asyncio.to_thread(client.cancel, remote_id)
+                    if self.is_cancelled(query_id):
                         return
                     batch = await asyncio.to_thread(_read_next_batch, reader)
                     if batch is _BATCH_END:
@@ -830,8 +868,9 @@ class QuailExecutor:
                         "device": self.settings.quail_device,
                     }
 
+                completed = True
                 try:
-                    regions = await asyncio.to_thread(client.report, remote_id)
+                    regions = await asyncio.to_thread(client.report, rid)
                     if regions:
                         fresh = sum(int(r.get("fresh_tokens", 0)) for r in regions)
                         cached = sum(int(r.get("cached_tokens", 0)) for r in regions)
@@ -848,8 +887,31 @@ class QuailExecutor:
                 except Exception:
                     pass
             finally:
-                self._active_flight_clients.pop(query_id, None)
-                client.close()
+                flight_aborted.set()
+                should_cancel_remote = False
+                with self._cancel_lock:
+                    rid_final = remote_id
+                    if rid_final is not None and not completed and query_id not in self._remote_cancelled:
+                        self._remote_cancelled.add(query_id)
+                        should_cancel_remote = True
+                    self._active_flight_clients.pop(query_id, None)
+
+                def _cleanup_flight() -> None:
+                    with client_lock:
+                        if should_cancel_remote and rid_final is not None:
+                            try:
+                                client.cancel(rid_final)
+                            except Exception:
+                                pass
+                        try:
+                            client.close()
+                        except Exception:
+                            pass
+
+                try:
+                    await asyncio.shield(asyncio.to_thread(_cleanup_flight))
+                except BaseException:
+                    _cleanup_flight()
             return
 
         # ── Mode 2: Real Quail Server on Modal H100 over authenticated HTTPS NDJSON ──
@@ -986,72 +1048,79 @@ class QuailExecutor:
                     }
                 return
 
-            # Streaming local CUDA Quail backend: fresh Session per query under worker lock
-            lock_state = threading.Lock()
-            lock_held = False
-            aborted = False
-            session: Any = None
-            reader: Any = None
+            # Streaming local CUDA Quail backend: single worker thread owns lock, Session, and reader end-to-end
+            cancel_event = threading.Event()
+            out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            ev_loop = asyncio.get_running_loop()
 
-            def _acquire_lock() -> bool:
-                nonlocal lock_held
-                while True:
-                    with lock_state:
-                        if aborted or self.is_cancelled(query_id):
-                            return False
-                    if self._worker_lock.acquire(timeout=0.05):
-                        with lock_state:
-                            if aborted or self.is_cancelled(query_id):
-                                self._worker_lock.release()
-                                return False
-                            lock_held = True
-                            return True
-
-            def _open_stream() -> tuple[Any, Any]:
-                nonlocal session, reader
-                cfg = self._build_engine_config()
-                sess = quail.Session(config=cfg)
-                sess.__enter__()
+            def _push(kind: str, payload: Any = None) -> None:
                 try:
-                    for name, tbl in tables.items():
-                        id_col = _table_id_col(tbl) or ""
-                        sess.register(name, tbl, id_col=id_col)
-                    rdr = sess.sql(sql).execute_stream(batch_rows=batch_rows)
-                except Exception:
-                    sess.close()
-                    raise
-                with lock_state:
-                    if aborted or self.is_cancelled(query_id):
-                        try:
-                            rdr.close()
-                        except Exception:
-                            pass
-                        try:
-                            sess.close()
-                        except Exception:
-                            pass
-                        return None, None
-                    session, reader = sess, rdr
-                return sess, rdr
+                    ev_loop.call_soon_threadsafe(out_queue.put_nowait, (kind, payload))
+                except RuntimeError:
+                    pass
 
+            def _cuda_worker() -> None:
+                acquired = False
+                try:
+                    while not cancel_event.is_set() and not self.is_cancelled(query_id):
+                        if self._worker_lock.acquire(timeout=0.05):
+                            acquired = True
+                            break
+                    if not acquired:
+                        return
+                    if cancel_event.is_set() or self.is_cancelled(query_id):
+                        return
+                    cfg = self._build_engine_config()
+                    session = quail.Session(config=cfg)
+                    session.__enter__()
+                    reader = None
+                    try:
+                        for name, tbl in tables.items():
+                            id_col = _table_id_col(tbl) or ""
+                            session.register(name, tbl, id_col=id_col)
+                        if cancel_event.is_set() or self.is_cancelled(query_id):
+                            return
+                        reader = session.sql(sql).execute_stream(batch_rows=batch_rows)
+                        while not cancel_event.is_set() and not self.is_cancelled(query_id):
+                            batch = _read_next_batch(reader)
+                            if batch is _BATCH_END:
+                                break
+                            raw_rows = batch.to_pylist()
+                            if raw_rows and not cancel_event.is_set() and not self.is_cancelled(query_id):
+                                _push("batch", raw_rows)
+                    finally:
+                        if reader is not None:
+                            try:
+                                reader.close()
+                            except Exception:
+                                pass
+                        try:
+                            session.close()
+                        except Exception:
+                            pass
+                except BaseException as exc:
+                    _push("error", exc)
+                finally:
+                    if acquired:
+                        self._worker_lock.release()
+                    _push("done", None)
+
+            worker = threading.Thread(target=_cuda_worker, daemon=True)
+            worker.start()
             try:
-                if not await asyncio.to_thread(_acquire_lock):
-                    return
-                if self.is_cancelled(query_id):
-                    return
-                sess_opened, rdr_opened = await asyncio.to_thread(_open_stream)
-                if sess_opened is None or rdr_opened is None:
-                    return
                 while True:
                     if self.is_cancelled(query_id):
+                        cancel_event.set()
                         return
-                    batch = await asyncio.to_thread(_read_next_batch, rdr_opened)
-                    if batch is _BATCH_END:
+                    kind, payload = await out_queue.get()
+                    if kind == "done":
                         break
-                    raw_rows = batch.to_pylist()
-                    if not raw_rows:
-                        continue
-                    normalized = self._normalize_batch(raw_rows, task_kind, ctx)
+                    if kind == "error":
+                        raise payload
+                    if self.is_cancelled(query_id):
+                        cancel_event.set()
+                        return
+                    normalized = self._normalize_batch(payload, task_kind, ctx)
                     yield normalized, {
                         "wall_s": round(time.monotonic() - t0, 3),
                         "backend": "quail-local",
@@ -1060,23 +1129,5 @@ class QuailExecutor:
                         "device": device_name,
                     }
             finally:
-                with lock_state:
-                    aborted = True
-                    rdr_to_close, sess_to_close = reader, session
-                    reader = None
-                    session = None
-                    should_release = lock_held
-                    lock_held = False
-                if rdr_to_close is not None:
-                    try:
-                        rdr_to_close.close()
-                    except Exception:
-                        pass
-                if sess_to_close is not None:
-                    try:
-                        sess_to_close.close()
-                    except Exception:
-                        pass
-                if should_release:
-                    self._worker_lock.release()
+                cancel_event.set()
             return

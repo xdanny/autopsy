@@ -606,8 +606,52 @@ async def test_unavailable_default_and_legacy_binding(cfg, fake_cli, tmp_path, m
     fake_home = tmp_path / "home"
     proj = fake_home / ".claude" / "projects" / "demo"
     proj.mkdir(parents=True)
-    # Place marker past 32 KiB to prove full transcript scanning works
-    (proj / "legacy.jsonl").write_text(("x" * 40000) + "\n[autopsy context: dataset='test-dataset']\n")
+    # Place marker inside a real JSONL user message past 32 KiB to prove full structured transcript scanning
+    (proj / "legacy.jsonl").write_text(
+        json.dumps({"type": "assistant", "message": {"role": "assistant", "content": "x" * 40000}})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "[autopsy context: dataset='test-dataset']\nhi"},
+            }
+        )
+        + "\n"
+    )
+    # Tool-result-only marker or mixed-dataset transcript must both be rejected with 409
+    (proj / "tool-only.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "tool_result",
+                            "content": "[autopsy context: dataset='test-dataset']",
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n"
+    )
+    (proj / "mixed-ds.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "[autopsy context: dataset='test-dataset']\n1"},
+            }
+        )
+        + "\n"
+        + json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "[autopsy context: dataset='other-dataset']\n2"},
+            }
+        )
+        + "\n"
+    )
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
 
     mgr = AgentManager(cfg)
@@ -621,10 +665,11 @@ async def test_unavailable_default_and_legacy_binding(cfg, fake_cli, tmp_path, m
         "claude",
         events=[{"type": "system", "session_id": "legacy"}, {"type": "result", "is_error": True}],
     )
-    # Missing transcript must fail closed with 409
-    with pytest.raises(AgentHarnessError) as missing_err:
-        await mgr.prepare_chat(Store(), harness="claude", session_id="unverified-missing", message="hi")
-    assert missing_err.value.status_code == 409
+    # Missing, tool-result-only, and mixed-dataset transcripts must all fail closed with 409
+    for bad_sid in ("unverified-missing", "tool-only", "mixed-ds"):
+        with pytest.raises(AgentHarnessError) as bad_err:
+            await mgr.prepare_chat(Store(), harness="claude", session_id=bad_sid, message="hi")
+        assert bad_err.value.status_code == 409
 
     updates = [
         e
@@ -1028,7 +1073,15 @@ async def test_resume_without_harness_and_legacy_claude_dataset_check(
     fake_home = tmp_path / "home"
     proj = fake_home / ".claude" / "projects" / "demo"
     proj.mkdir(parents=True)
-    (proj / "legacy-other.jsonl").write_text("[autopsy context: dataset='other-ds']\nhello\n")
+    (proj / "legacy-other.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "message": {"role": "user", "content": "[autopsy context: dataset='other-ds']\nhello"},
+            }
+        )
+        + "\n"
+    )
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
     with pytest.raises(AgentHarnessError) as exc:
         await mgr.prepare_chat(Store(), session_id="legacy-other", message="hijack")
@@ -1105,3 +1158,132 @@ async def test_executor_cancel_is_idempotent_under_concurrent_calls(tmp_path, mo
         asyncio.to_thread(ex.cancel, "q-once"),
     )
     assert len(posts) == 1
+
+
+async def test_local_cuda_cancel_during_open_stream_holds_lock_until_native_work_ends(
+    tmp_path, monkeypatch
+):
+    import threading
+
+    import pyarrow as pa
+
+    from autopsy.quail_exec import QuailExecutor
+
+    cfg = Settings(storage_uri=str(tmp_path), quail_backend="quail")
+    ex = QuailExecutor(cfg)
+    monkeypatch.setattr(QuailExecutor, "_has_local_cuda_quail", staticmethod(lambda: True))
+
+    opening = threading.Event()
+    release_open = threading.Event()
+    closed = threading.Event()
+
+    class _FakeSession:
+        def __init__(self, config=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def register(self, name, tbl, id_col=""):
+            pass
+
+        def sql(self, _sql):
+            opening.set()
+            release_open.wait(timeout=5.0)
+            return SimpleNamespace(execute_stream=lambda batch_rows=32: SimpleNamespace(close=lambda: None))
+
+        def close(self):
+            closed.set()
+
+    monkeypatch.setattr(ex, "_build_engine_config", lambda: SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "quail", SimpleNamespace(Session=_FakeSession))
+
+    async def _consume():
+        async for _ in ex.execute_stream(
+            query_id="q-open",
+            sql="SELECT 1",
+            tables={"traces": pa.table({"trace_id": ["t1"]})},
+            task_kind="sql",
+        ):
+            pass
+
+    task = asyncio.create_task(_consume())
+    await asyncio.to_thread(opening.wait, 5.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Lock MUST STILL BE HELD while native _open_stream is still running!
+    assert not ex._worker_lock.acquire(blocking=False), "Worker lock released while native call active!"
+
+    release_open.set()
+    assert await asyncio.to_thread(closed.wait, 5.0), "Native session was not closed after exit!"
+    await asyncio.sleep(0.1)
+    assert ex._worker_lock.acquire(blocking=False), "Worker lock leaked after native call finished!"
+    ex._worker_lock.release()
+
+
+async def test_flight_cancel_still_sends_remote_rpc_on_task_cancel(tmp_path, monkeypatch):
+    import threading
+
+    import pyarrow as pa
+
+    from autopsy.quail_exec import QuailExecutor
+
+    cfg = Settings(storage_uri=str(tmp_path), quail_endpoint="grpc://127.0.0.1:50051")
+    ex = QuailExecutor(cfg)
+    submitted = threading.Event()
+    allow_read_finish = threading.Event()
+    cancelled_remote: list[str] = []
+    closed_client = False
+
+    class _FakeFlight:
+        def __init__(self, endpoint, token=None):
+            pass
+
+        def upload_table(self, name, tbl, id_col=None):
+            pass
+
+        def submit(self, sql, query_id):
+            submitted.set()
+            return {"id": "remote-42"}
+
+        def stream_batches(self, remote_id):
+            class _Reader:
+                def read_next_batch(self):
+                    allow_read_finish.wait(timeout=5.0)
+                    raise StopIteration
+
+            return _Reader()
+
+        def cancel(self, remote_id):
+            assert not closed_client, "Flight cancel called after client.close()!"
+            cancelled_remote.append(remote_id)
+
+        def close(self):
+            nonlocal closed_client
+            closed_client = True
+
+    monkeypatch.setattr("autopsy.quail_exec.QuailFlightClient", _FakeFlight)
+
+    async def _consume():
+        async for _ in ex.execute_stream(
+            query_id="q-flight",
+            sql="SELECT 1",
+            tables={"traces": pa.table({"trace_id": ["t1"]})},
+            task_kind="sql",
+        ):
+            pass
+
+    task = asyncio.create_task(_consume())
+    await asyncio.to_thread(submitted.wait, 5.0)
+    await asyncio.sleep(0.05)
+    # Cancel task directly BEFORE calling ex.cancel(); finally must send Flight cancel RPC before close
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    allow_read_finish.set()
+    assert cancelled_remote == ["remote-42"]
+    # Subsequent ex.cancel must be idempotent and NOT send a duplicate RPC
+    ex.cancel("q-flight")
+    assert cancelled_remote == ["remote-42"]
