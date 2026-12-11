@@ -206,7 +206,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.25.0" },
     { name = "python-multipart", specifier = ">=0.0.17" },
-    { name = "quail-engine", git = "https://github.com/xdanny/quail.git?branch=feat%2Fsplash-native-backend" },
+    { name = "quail-engine", git = "https://github.com/xdanny/quail-mlx.git?branch=main" },
     { name = "rich", specifier = ">=13.9.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8.0" },
     { name = "sse-starlette", specifier = ">=2.2.0" },
@@ -2685,7 +2685,7 @@ wheels = [
 [[package]]
 name = "quail-engine"
 version = "0.2.0"
-source = { git = "https://github.com/xdanny/quail.git?branch=feat%2Fsplash-native-backend#84e0b16762736e9332ff6735270c8a4bda022fdb" }
+source = { git = "https://github.com/xdanny/quail-mlx.git?branch=main#822f746cb7642edcbfa03468a2ea3de838f612f6" }
 dependencies = [
     { name = "datasets" },
     { name = "gigatoken" },

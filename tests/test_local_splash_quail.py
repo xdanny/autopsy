@@ -270,3 +270,54 @@ def test_status_and_health_reflect_env_splash_lanes(tmp_path, monkeypatch) -> No
         assert client.get("/api/health").json()["splash_max_concurrent"] == 2
         assert client.get("/api/v1/quail/status").json()["splash_max_concurrent"] == 2
 
+    monkeypatch.setenv("QUAIL_SPLASH_MAX_CONCURRENT", "typo")
+    with TestClient(app) as client:
+        assert client.get("/api/health").json()["splash_max_concurrent"] is None
+        assert client.get("/api/v1/quail/status").json()["splash_max_concurrent"] is None
+
+
+async def test_queued_local_query_aborts_if_reconfigured_before_lock(tmp_path) -> None:
+    import asyncio
+
+    import pyarrow as pa
+    import pytest
+
+    cfg = Settings(storage_uri=str(tmp_path), quail_backend="splash")
+    ex = QuailExecutor(cfg)
+    fake_backend = SimpleNamespace(requires_cuda=False, request_settings={"backend_name": "splash"})
+    opened_session = False
+
+    def _fail_session(*args, **kwargs):
+        nonlocal opened_session
+        opened_session = True
+        raise AssertionError("Must not open local quail.Session after reconfigure to HTTP")
+
+    with (
+        patch.object(ex, "_get_registered_backend", return_value=fake_backend),
+        patch("quail.Session", side_effect=_fail_session),
+    ):
+        # Hold worker lock while a local query queues up, then switch to HTTP before releasing
+        ex._worker_lock.acquire()
+        try:
+            async def _run_query():
+                async for _ in ex.execute_stream(
+                    sql="SELECT 1",
+                    tables={"t": pa.table({"id": ["1"]})},
+                    query_id="q-race",
+                    task_kind="sql",
+                ):
+                    pass
+
+            task = asyncio.create_task(_run_query())
+            await asyncio.sleep(0.05)
+            cfg.quail_backend = "quail"
+            cfg.quail_endpoint = "https://example.modal.run"
+            ex._config_generation += 1
+        finally:
+            ex._worker_lock.release()
+
+        with pytest.raises(RuntimeError, match="configuration changed"):
+            await task
+    assert not opened_session
+
+

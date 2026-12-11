@@ -742,7 +742,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 status_code=400,
                 detail="Endpoint must start with https://, http://, grpc://, or grpc+tls:// (or pass backend='splash' or backend='omlx')",
             )
+        probe_token: str | None = None
+
         def _apply_remote() -> None:
+            nonlocal probe_token
             cfg.quail_backend = req_backend or "quail"
             cfg.quail_endpoint = ep
             if body.token is not None and body.token.strip():
@@ -751,6 +754,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 cfg.quail_model = body.model.strip()
             if body.device:
                 cfg.quail_device = body.device.strip()
+            probe_token = cfg.quail_server_token
 
         _gen, snap = await asyncio.to_thread(executor.reconfigure, _apply_remote)
         save_connection(cfg)
@@ -759,8 +763,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if body.warm and (ep.startswith("http://") or ep.startswith("https://")):
             try:
                 headers = (
-                    {"Authorization": f"Bearer {cfg.quail_server_token}"}
-                    if cfg.quail_server_token
+                    {"Authorization": f"Bearer {probe_token}"}
+                    if probe_token
                     else {}
                 )
                 async with httpx.AsyncClient(timeout=90.0) as http:

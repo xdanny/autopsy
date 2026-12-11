@@ -30,24 +30,26 @@ if [ -n "$compile" ] || [ -z "$platform" ]; then
 fi
 
 QUAIL_DIR=".quail-main"
-QUAIL_REPO="${QUAIL_REPO_URL:-https://github.com/xdanny/quail.git}"
-QUAIL_BRANCH="${QUAIL_BRANCH:-feat/splash-native-backend}"
+QUAIL_REPO="${QUAIL_REPO_URL:-https://github.com/xdanny/quail-mlx.git}"
+QUAIL_BRANCH="${QUAIL_BRANCH:-main}"
 WHEELS_URL="${QUAIL_NATIVE_WHEELS_URL:-https://github.com/fsdatalab/quail/releases/download/native-wheels}"
 
 if [ -d "$QUAIL_DIR/.git" ]; then
   git -C "$QUAIL_DIR" remote set-url origin "$QUAIL_REPO"
   git -C "$QUAIL_DIR" fetch --depth 15 origin "$QUAIL_BRANCH"
-  git -C "$QUAIL_DIR" checkout -q "origin/$QUAIL_BRANCH"
+  git -C "$QUAIL_DIR" checkout -q FETCH_HEAD
 else
   git clone --depth 15 --branch "$QUAIL_BRANCH" "$QUAIL_REPO" "$QUAIL_DIR"
 fi
+
+TARGET_HEAD="$(git -C "$QUAIL_DIR" rev-parse HEAD)"
 
 WHEEL_TMP="$(mktemp)"
 trap 'rm -f "$WHEEL_TMP"' EXIT
 
 matched_commit=""
 matched_key=""
-for rev in $(git -C "$QUAIL_DIR" rev-list --max-count=10 "origin/$QUAIL_BRANCH"); do
+for rev in $(git -C "$QUAIL_DIR" rev-list --max-count=10 "$TARGET_HEAD"); do
   git -C "$QUAIL_DIR" checkout -q "$rev"
   key="$(uv run --no-project python "$QUAIL_DIR/tools/native_key.py")"
   if curl -fsSL -o "$WHEEL_TMP" "$WHEELS_URL/quail_native-$key-$platform.whl" 2>/dev/null; then
@@ -105,6 +107,6 @@ PY
   exit 0
 fi
 
-git -C "$QUAIL_DIR" checkout -q origin/main
-echo "No prebuilt _quail_native wheel found on recent main commits ($platform); compiling via uv sync."
+git -C "$QUAIL_DIR" checkout -q "$TARGET_HEAD"
+echo "No prebuilt _quail_native wheel found on recent $QUAIL_BRANCH commits ($platform); compiling via uv sync."
 exec uv sync --extra dev "$@"

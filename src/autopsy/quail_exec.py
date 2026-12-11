@@ -384,8 +384,8 @@ class QuailExecutor:
         self._active_local_conn: tuple[Any, ...] | None = None
         self._config_generation: int = 0
 
-    def effective_splash_max_concurrent(self) -> int:
-        """Return effective Splash lane count (1..8) from settings, env, or default."""
+    def effective_splash_max_concurrent(self) -> int | None:
+        """Return effective Splash lane count (1..8), or None if env override is invalid."""
         val = getattr(self.settings, "splash_max_concurrent", None)
         if val is not None:
             return min(8, max(1, int(val)))
@@ -394,7 +394,7 @@ class QuailExecutor:
             try:
                 return min(8, max(1, int(raw.strip())))
             except ValueError:
-                pass
+                return None
         return 4
 
     def _local_backend_name(self) -> str:
@@ -902,8 +902,18 @@ class QuailExecutor:
             use_request_backend = self.is_request_backend
 
             if use_request_backend:
+                expected_gen = self._config_generation
+
                 def _run_request_isolated() -> tuple[list[list[dict[str, Any]]], dict[str, Any], tuple[str, str, str]]:
                     with self._worker_lock:
+                        if (
+                            self._config_generation != expected_gen
+                            or self.backend_mode != "quail-local"
+                            or not self.is_request_backend
+                        ):
+                            raise RuntimeError(
+                                "Quail backend configuration changed before local query started."
+                            )
                         cfg = self._build_engine_config()
                         actual_meta = (
                             self._local_backend_name(),
