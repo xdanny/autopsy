@@ -8,9 +8,9 @@
 
 You need an Apple Silicon Mac (64 GB unified memory for `Qwen4-35B-A3B` oQ6e, or 32 GB+ for `inkling-2-mini-native`), Python 3.12, [`uv`](https://docs.astral.sh/uv/), Node.js 18+, and [Splash 1.8.0](https://github.com/xdanny/quail-mlx/blob/main/docs/apple-silicon-mlx.md) (or oMLX).
 
-1. **Have your local MLX Qwen4 model and DFlash2 draft in `~/.omlx/`:**
-   - Base model checkpoint: `~/.omlx/models/qwen4-35b-oq6e-mtp` (`Qwen4-35B-A3B-oQ6e-mtp`, quantized from [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B))
-   - Speculative draft model: `~/.omlx/drafts/qwen4-35b-dflash2` (from [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2))
+1. **Have your local MLX Qwen4 model and Splash 1.8.0 native DFlash2 draft ready:**
+   - Base model checkpoint: `~/.omlx/models/qwen4-35b-oq6e-mtp` (`Qwen4-35B-A3B-oQ6e-mtp`, MLX quantization of [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B); Splash 1.8.0 also supports `mlx-community/Qwen4-35B-A3B-4bit` and other MLX/GGUF checkpoints)
+   - Splash native draft model: [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) (auto-resolved by Splash 1.8.0, or cached locally at `~/.omlx/drafts/qwen4-35b-dflash2`)
 
 2. **Clone, install, build the UI, and launch on `tau2-bench` with direct Splash native:**
 

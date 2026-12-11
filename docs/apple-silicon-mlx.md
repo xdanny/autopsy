@@ -24,8 +24,8 @@ On a 64 GB Apple Silicon Mac, use the mixed-precision MLX quantization alongside
 | Role | Local folder | Source / Format | Disk size | Notes |
 | --- | --- | --- | --- | --- |
 | **Target model** (`qwen4-35b-oq6e-mtp`) | `~/.omlx/models/qwen4-35b-oq6e-mtp` | `Qwen4-35B-A3B-oQ6e-mtp` (oMLX `oQ6e` MLX quantization of `Qwen/Qwen4-35B-A3B`, 6.665 effective bits/weight backbone) | 45.4 GiB (28.7 GiB weights with SSD n-gram offload in oMLX) | Uses `tokenizer-compat/tokenizer.json` for fast Rust/Python tokenization; enable **Trust Remote Code** in oMLX |
-| **Draft model** (`qwen4-35b-dflash2`) | `~/.omlx/drafts/qwen4-35b-dflash2` | Fine-tuned from [`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) | ~1.5 GB | Block-diffusion drafter auto-detected by Splash for `qwen4-35b-oq6e-mtp` |
-| **Smaller alternative** (`inkling-2-mini-native`) | `~/.omlx/models/inkling-2-mini-native` | Thinking Machines Lab Inkling 2 Mini (optional draft `~/.omlx/drafts/inkling-2-mini-dflash2`) | ~19 GB | Lighter footprint for 32 GB Macs or multitasking |
+| **Draft model** (`qwen4-35b-dflash2`) | `~/.omlx/drafts/qwen4-35b-dflash2` | Splash 1.8.0's first-party [`incoai/Qwen4-35B-A3B-DFlash2`](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) | ~1.5 GB | Inco AI's native long-context DFlash2 block-diffusion drafter for Splash 1.8.0 (auto-downloaded by Splash if no local draft dir is passed; replaces the older pre-1.8.0 RadixArk draft; Splash uses DFlash2 rather than Qwen4's built-in 1-token MTP head) |
+| **Smaller alternative** (`inkling-2-mini-native`) | `~/.omlx/models/inkling-2-mini-native` | Thinking Machines Lab Inkling 2 Mini + Splash native [`incoai/Inkling-2-Mini-DFlash2`](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2) (`~/.omlx/drafts/inkling-2-mini-dflash2`) | ~19 GB | Lighter footprint for 32 GB Macs or multitasking |
 
 ### Using Another Base Model or MLX Quantization
 
