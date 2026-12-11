@@ -826,17 +826,28 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
 
     early_client = _EarlyRejectClient()
     early_handle = _FlightQueryHandle(early_client)  # type: ignore[arg-type]
+    orig_wait = early_handle._cond.wait
+    wait_entered = threading.Event()
+
+    def _tracked_wait(timeout: float | None = None) -> bool:
+        wait_entered.set()
+        return orig_wait(timeout=timeout)
+
+    monkeypatch.setattr(early_handle._cond, "wait", _tracked_wait)
     t_submit = threading.Thread(target=lambda: early_handle.submit("SELECT 1", query_id="early-q"))
     t_submit.start()
     assert early_submit_started.wait(timeout=5.0)
-    # Start early cancel while server has NOT registered yet, then spam mark_cancel_requested()
-    # to ensure wait_for() does not burn through retries in <1ms before server registers at ~30ms!
+    # Start early cancel while server has NOT registered yet, then confirm wait() entry and fire
+    # repeated mark_cancel_requested() wakes: wait_for() must preserve backoff (still only 1 attempt).
     t_early_cancel = threading.Thread(target=early_handle.request_cancel)
     t_early_cancel.start()
-    time.sleep(0.01)
-    for _ in range(8):
+    for _ in range(4):
+        assert wait_entered.wait(timeout=2.0)
+        wait_entered.clear()
         early_handle.mark_cancel_requested()
-    time.sleep(0.02)
+    assert retry_events == ["cancel:not_found:early-q"], (
+        f"Spurious wakes exhausted retry budget early: {retry_events}"
+    )
     early_client.registered = True
     # Must succeed via scheduled retry WHILE submit() reply is still blocked!
     assert early_cancel_ok.wait(timeout=2.0), f"Retry did not succeed while submit hung: {retry_events}"
@@ -859,6 +870,7 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
     # Bookkeeping + waiter wakeup: close() notifies register_remote_id() waiters and never records failed cancel
     close_cancel_entered = threading.Event()
     allow_close_cancel = threading.Event()
+    reg_waiting = threading.Event()
 
     class _CloseWaitClient:
         def cancel(self, remote_id: str) -> None:
@@ -871,15 +883,31 @@ def test_cancel_active_run_offloads_rpc_and_flight_lost_submit_and_backpressure(
 
     cw_handle = _FlightQueryHandle(_CloseWaitClient())  # type: ignore[arg-type]
     cw_handle._submitted_id = "cw-q"
-    t_cw_close = threading.Thread(target=cw_handle.close)
+    cw_orig_wait = cw_handle._cond.wait
+
+    def _cw_tracked_wait(timeout: float | None = None) -> bool:
+        reg_waiting.set()
+        return cw_orig_wait(timeout=timeout)
+
+    monkeypatch.setattr(cw_handle._cond, "wait", _cw_tracked_wait)
+    t_cw_close = threading.Thread(target=cw_handle.close, daemon=True)
     t_cw_close.start()
     assert close_cancel_entered.wait(timeout=5.0)
-    # Concurrent register_remote_id() sees cw-q in _cancel_in_flight and waits; close() must wake it!
-    t_cw_reg = threading.Thread(target=lambda: cw_handle.register_remote_id("cw-q"))
+    # Concurrent register_remote_id() enters Condition.wait() on cw-q; release close only after confirmed wait
+    reg_result: list[bool] = []
+    t_cw_reg = threading.Thread(
+        target=lambda: reg_result.append(cw_handle.register_remote_id("cw-q")),
+        daemon=True,
+    )
     t_cw_reg.start()
-    time.sleep(0.02)
+    assert reg_waiting.wait(timeout=2.0)
     allow_close_cancel.set()
     t_cw_close.join(timeout=5.0)
-    t_cw_reg.join(timeout=5.0)
-    assert not t_cw_reg.is_alive(), "register_remote_id() remained blocked after close() finished"
-    assert "cw-q" not in cw_handle._cancelled_ids
+    t_cw_reg.join(timeout=2.0)
+    try:
+        assert not t_cw_reg.is_alive(), "register_remote_id() remained blocked after close() finished"
+        assert reg_result == [False]
+        assert "cw-q" not in cw_handle._cancelled_ids
+    finally:
+        with cw_handle._lock:
+            cw_handle._cond.notify_all()
